@@ -15,7 +15,7 @@ val versionCode = Regex("versionCode = (\\d+)").find(androidBuild)!!.groupValues
 val ownServers = findProperty("OWN_SERVERS") == "true" // The version without a panel.
 val panelUrl = if (ownServers) "" else (findProperty("PANEL_URL") as String? ?: System.getenv("PANEL_URL") ?: "").trim().trimEnd('/')
 
-val tmdbKey = file("../tmdb.key").takeIf { it.exists() }?.readText()?.trim().orEmpty()
+val tmdbKey = file("../tmdb.key").takeIf { it.exists() && !ownServers }?.readText()?.trim().orEmpty()
 val sourceUrl = file("../source-url.txt").takeIf { it.exists() }?.readText()?.trim().orEmpty()
 val mac = System.getProperty("os.name").startsWith("Mac")
 val linux = findProperty("LINUX") == "true" // Only for linuxBundle, which build-linux.ps1 runs.

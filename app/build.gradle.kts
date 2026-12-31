@@ -31,7 +31,7 @@ android {
         buildConfigField("String", "PANEL_URL", "\"$panelUrl\"")
         buildConfigField("boolean", "OWN_SERVERS", "$ownServers")
         buildConfigField("String", "SOURCE_URL", "\"${rootProject.file("source-url.txt").takeIf { it.exists() }?.readText()?.trim().orEmpty()}\"") // Where people can get this code, as FFmpeg's licence requires.
-        buildConfigField("String", "TMDB_KEY", "\"${rootProject.file("tmdb.key").takeIf { it.exists() }?.readText()?.trim().orEmpty()}\"") // For finding which show an episode belongs to.
+        buildConfigField("String", "TMDB_KEY", "\"${rootProject.file("tmdb.key").takeIf { it.exists() && findProperty("OWN_SERVERS") != "true" }?.readText()?.trim().orEmpty()}\"") // For finding which show an episode belongs to. Not in the version without a panel, which anyone can download.
     }
 
     sourceSets["main"].java.srcDir("src/ffmpeg/java") // Not in main, because the PC version compiles that too.
