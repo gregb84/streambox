@@ -1,0 +1,4 @@
+#!/bin/sh
+# Opens StreamBox. It brings its own Java; only VLC has to be installed.
+here=$(dirname "$(readlink -f "$0")")
+exec "$here/jre/bin/java" -Xmx768m -Dcompose.application.configure.swing.globals=true -cp "$here/lib/*" com.streambox.player.MainKt "$@"

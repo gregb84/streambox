@@ -67,7 +67,10 @@ sealed interface GroupLine {
 }
 
 /** Everything belonging to the signed-in profile. Lists are cached until the profile is closed. */
-class Session(val profile: Profile, val allSources: List<Source>, /** Logins that failed, by their key. */ val problems: Map<String, String>, private val store: Store, val addons: List<AddonClient> = emptyList()) {
+class Session(profile: Profile, val allSources: List<Source>, /** Logins that failed, by their key. */ val problems: Map<String, String>, private val store: Store, val addons: List<AddonClient> = emptyList()) {
+    /** Replaced only when its PIN changes. Anything else about it needs a new session. */
+    var profile by mutableStateOf(profile)
+
     /** Discover only shows when the panel lists add-ons. Without a panel it is where to add them. */
     val sections get() = Section.entries.filter { it != Section.DISCOVER || ownServers || addons.isNotEmpty() }
 
@@ -765,9 +768,18 @@ class AppModel(private val app: StreamBoxApp) : ViewModel() {
         show(Session(old.profile, old.allSources, old.problems, store, all.map { AddonClient(http, it) }), Screen.Addons)
     }
 
-    fun signIn(username: String, password: String, name: String, pin: String, address: String = "") {
+    fun signIn(username: String, password: String, name: String, address: String = "") {
         val a = account(username, password, address) ?: return
-        connect(Profile(UUID.randomUUID().toString(), name.ifBlank { username }.trim(), a.username, a.password, "", pin, url = a.url))
+        connect(Profile(UUID.randomUUID().toString(), name.ifBlank { username }.trim(), a.username, a.password, "", "", url = a.url))
+    }
+
+    /** Locks the open profile with [pin], or unlocks it if that is empty. */
+    fun setPin(pin: String) {
+        val open = session ?: return
+        if (busy) return
+        val profile = open.profile.copy(pin = pin)
+        save(profile)
+        open.profile = profile
     }
 
     fun openProfile(profile: Profile) { refreshNote = ""; connect(profile) }

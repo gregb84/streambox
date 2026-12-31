@@ -93,6 +93,7 @@ fun SettingsScreen(model: AppModel, session: Session) {
     val crashFile = (context.applicationContext as StreamBoxApp).store.crashFile
     var crash by remember { mutableStateOf(try { crashFile.readText() } catch (_: java.io.IOException) { "" }) }
     var showCrash by remember { mutableStateOf(false) }
+    var askPin by remember { mutableStateOf(false) }
     val back = remember { session.settingsFocus } // The group list we are coming back from.
     LaunchedEffect(Unit) { session.settingsFocus = null }
 
@@ -148,6 +149,7 @@ fun SettingsScreen(model: AppModel, session: Session) {
         }
 
         Heading(Brand.name)
+        SettingRow("Profile PIN", "Asked for when ${session.profile.name} is opened or removed.", if (session.profile.pin.isEmpty()) "Off" else "On") { askPin = true }
         SettingRow("Refresh playlists", model.refreshNote.ifEmpty { "Gets the latest channels, movies and series from your ${if (ownServers) "servers" else "provider, and any new server addresses"}." }, "") { model.refreshPlaylists() }
         SettingRow("Servers and logins",
             if (session.problems.isEmpty()) "Add another ${if (ownServers) "server" else "login"} to this profile. Everything appears in one list." else "Not connected: ${session.profile.logins.filter { it.key in session.problems }.joinToString { it.label }}",
@@ -171,6 +173,8 @@ fun SettingsScreen(model: AppModel, session: Session) {
         confirmButton = { TextButton("Cancel", { model.cancelRefresh() }, Modifier.startFocus()) },
     )
 
+    if (askPin) PinDialog(session.profile, { model.setPin(it); askPin = false }, { askPin = false })
+
     if (showCrash) AlertDialog(
         onDismissRequest = { showCrash = false }, containerColor = Panel, shape = RoundedCornerShape(12.dp),
         title = { Text("Last crash") },
@@ -193,6 +197,39 @@ fun SettingsScreen(model: AppModel, session: Session) {
             },
         )
     }
+}
+
+/** Sets, changes or removes a profile's PIN. The old one is needed first, so nobody else can change it while the profile is open. */
+@Composable
+private fun PinDialog(profile: Profile, onSave: (String) -> Unit, onClose: () -> Unit) {
+    val locked = profile.pin.isNotEmpty()
+    var old by remember { mutableStateOf("") }
+    var new by remember { mutableStateOf("") }
+    var problem by remember { mutableStateOf("") }
+    fun save(pin: String) {
+        if (locked && old != profile.pin) { problem = "The current PIN isn't right."; old = "" }
+        else if (pin.isNotEmpty() && pin.length != 4) problem = "The PIN has to be 4 digits."
+        else onSave(pin)
+    }
+    val submit = { if (new.isEmpty()) problem = "Type a new 4-digit PIN." else save(new) }
+    AlertDialog(
+        onDismissRequest = onClose, containerColor = Panel, shape = RoundedCornerShape(12.dp),
+        title = { Text(if (locked) "Change or remove PIN" else "Set a PIN") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (locked) Field("Current PIN", old, { v -> old = v.filter(Char::isDigit).take(4) }, Modifier.startFocus(), secret = true, digits = true)
+                Field("New 4-digit PIN", new, { v -> new = v.filter(Char::isDigit).take(4) }, Modifier.startFocus(!locked), secret = true, digits = true, onDone = submit)
+                if (problem.isNotEmpty()) Text(problem, color = Alert)
+            }
+        },
+        confirmButton = { TextButton("Save", submit) },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (locked) TextButton("Remove PIN", { save("") })
+                TextButton("Cancel", onClose)
+            }
+        },
+    )
 }
 
 // ---------------------------------------------------------------- Hide and reorder groups

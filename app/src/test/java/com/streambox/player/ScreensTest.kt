@@ -237,6 +237,46 @@ class ScreensTest {
         assertEquals("s2:bob/1", s.live.group)
     }
 
+    @Test fun infoBarSwitchesToRecentChannels() {
+        val s = session()
+        val all = runBlocking { s.items(Kind.LIVE, null) }.associateBy { it.name }
+        listOf("Two channel 1", "One channel 2", "One channel 1").forEach { s.watched(all.getValue(it)) }
+        s.live.full = true
+        show { HomeScreen(model, s) }
+        rule.waitUntil(15_000) { s.live.channel != null }
+        assertEquals("One channel 1", s.live.channel?.name)
+        fun bar() = rule.onAllNodesWithText("Last watched", substring = true).fetchSemanticsNodes().isNotEmpty()
+        fun showBar() { if (!bar()) press(KeyEvent.KEYCODE_DPAD_CENTER); assertTrue(bar()) }
+        showBar()
+        press(KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_RIGHT)
+        picture("info-recent")
+        press(KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER)
+        assertEquals("On another server and in another group", "Two channel 1", s.live.channel?.name)
+        showBar()
+        press(KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER)
+        assertEquals("Straight back", "One channel 1", s.live.channel?.name)
+        showBar()
+        press(KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_BACK)
+        assertTrue("Back only closes the bar", s.live.full && !bar())
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        assertTrue(bar())
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        assertTrue("OK with nothing highlighted still hides the bar", !bar() && s.live.channel?.name == "One channel 1")
+    }
+
+    @Test fun channelOpenedFromSearchSwitchesToRecentToo() {
+        val s = session()
+        val all = runBlocking { s.items(Kind.LIVE, null) }.associateBy { it.name }
+        listOf("Two channel 1", "One channel 2").forEach { s.watched(all.getValue(it)) }
+        show { PlayerScreen(model, s, Screen.Play(listOf(all.getValue("One channel 1")), 0)) {} }
+        fun bar() = rule.onAllNodesWithText("Last watched", substring = true).fetchSemanticsNodes().isNotEmpty()
+        rule.waitUntil(15_000) { rule.onAllNodes(isFocused()).fetchSemanticsNodes().isNotEmpty() }
+        if (!bar()) press(KeyEvent.KEYCODE_DPAD_CENTER)
+        assertTrue(bar())
+        press(KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER)
+        assertEquals("Two channel 1", all.values.first { it.key == s.lastKey }.name)
+    }
+
     @Test fun oneServerHasNoHeading() {
         val s = session(1)
         assertEquals(listOf("s1:ann/1", "s1:ann/2"), runBlocking { s.lines(s.categories(Kind.LIVE)) }.map { it.key })
@@ -1094,7 +1134,8 @@ class ScreensTest {
             onRemote().assert(hasText("Server address")).performTextInput("$address/get.php?username=ann&password=secret&type=m3u_plus")
             rule.waitForIdle()
             onRemote().assert(hasText(address))
-            press(*IntArray(5) { KeyEvent.KEYCODE_DPAD_DOWN })
+            assertEquals(0, rule.onAllNodesWithText("PIN", substring = true).fetchSemanticsNodes().size)
+            press(*IntArray(4) { KeyEvent.KEYCODE_DPAD_DOWN })
             onRemote().assert(hasText("Sign in"))
             press(KeyEvent.KEYCODE_DPAD_CENTER)
             assertTrue("Sign in did nothing", model.busy || model.session != null)
@@ -1121,6 +1162,14 @@ class ScreensTest {
             waitFor("Refreshed at")
             assertEquals(Section.SETTINGS, model.session!!.section)
             picture("own-refreshed")
+
+            // Text boxes in dialogs never settle in this simulator, so typing the PIN is tested in PcTest.
+            rule.onNodeWithText("Profile PIN").performScrollTo()
+            rule.runOnUiThread { model.setPin("1234") }
+            rule.waitForIdle()
+            assertEquals(listOf("1234", "1234"), listOf(app.store.profiles.single().pin, model.session!!.profile.pin))
+            rule.runOnUiThread { model.setPin("") }
+            assertEquals("", app.store.profiles.single().pin)
         } finally { java.security.Security.removeProvider(keys.name); ownServers = false }
     }
 

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.os.Handler
+import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -153,7 +154,8 @@ fun Immersive(on: Boolean) {
 fun PlayerScreen(model: AppModel, session: Session, play: Screen.Play, onClose: () -> Unit) {
     val context = LocalContext.current
     var index by remember { mutableIntStateOf(play.index) }
-    val item = play.queue[index]
+    var queue by remember { mutableStateOf(play.queue) } // Recent channels are added when switched to.
+    val item = queue[index]
     val live = item.kind == Kind.LIVE && play.catchUp == null
 
     var hls by remember { mutableStateOf(model.settings.hls) }
@@ -171,6 +173,7 @@ fun PlayerScreen(model: AppModel, session: Session, play: Screen.Play, onClose: 
     var buffering by remember { mutableStateOf(true) }
     var bannerShown by remember { mutableIntStateOf(0) } // Bumped to show the live banner again.
     var banner by remember { mutableStateOf(live) }
+    var recentAt by remember { mutableIntStateOf(-1) } // Which recent channel in the banner is highlighted, or -1 for none.
     var controls by remember { mutableStateOf(false) }
 
     val player = remember { newPlayer(context, model.settings) }
@@ -228,10 +231,20 @@ fun PlayerScreen(model: AppModel, session: Session, play: Screen.Play, onClose: 
         player.prepare()
     }
     fun move(by: Int) {
-        if (play.queue.size < 2) return
-        index = (index + by + play.queue.size) % play.queue.size
+        if (queue.size < 2) return
+        index = (index + by + queue.size) % queue.size
+        recentAt = -1
         bannerShown++
     }
+    val recents = if (live) session.recentBut(item, recentRoom()) else emptyList()
+    val picking = live && banner && !failed && recentAt in recents.indices
+    fun jump(to: Item) {
+        if (queue.none { it.key == to.key }) queue = queue + to
+        index = queue.indexOfFirst { it.key == to.key }
+        recentAt = -1
+        bannerShown++
+    }
+    BackHandler(picking) { recentAt = -1; banner = false }
 
     LaunchedEffect(index) {
         session.lastKey = if (live) item.key else session.lastKey
@@ -283,7 +296,7 @@ fun PlayerScreen(model: AppModel, session: Session, play: Screen.Play, onClose: 
     // Not while the controls are in use, but once offered it stays.
     LaunchedEffect(finished) { if (finished && byItself()) playNext() }
     LaunchedEffect(index) { if (!live) while (true) { delay(1000); if (player.duration > 0 && player.currentPosition > player.duration * 8 / 10) lookAhead(); offering = !declined && (nearEnd(player.currentPosition, player.duration) || credits?.covers(player.currentPosition) == true) && (offering || !controls) && upNext() != null } }
-    LaunchedEffect(bannerShown) { if (live) { banner = true; delay(4000); banner = false } }
+    LaunchedEffect(bannerShown) { if (live) { banner = true; delay(if (recentAt >= 0) 8000 else 4000); banner = false; recentAt = -1 } }
 
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner, index) {
@@ -320,8 +333,9 @@ fun PlayerScreen(model: AppModel, session: Session, play: Screen.Play, onClose: 
                 Key.DirectionDown, Key.ChannelUp -> ({ move(1) })
                 Key.DirectionUp, Key.ChannelDown -> ({ move(-1) })
                 Key.Menu -> ({ options = true })
-                Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> ({ if (e.nativeKeyEvent.repeatCount > 0) options = true else bannerShown++ })
-                Key.DirectionLeft, Key.DirectionRight -> ({ bannerShown++ })
+                Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> ({ if (e.nativeKeyEvent.repeatCount > 0) options = true else if (picking) jump(recents[recentAt]) else bannerShown++ })
+                Key.DirectionLeft -> ({ if (picking) recentAt--; bannerShown++ })
+                Key.DirectionRight -> ({ recentAt = if (banner) minOf(recentAt + 1, recents.lastIndex) else -1; bannerShown++ })
                 else -> null
             }
             if (action != null && e.type == KeyEventType.KeyDown) action()
@@ -356,8 +370,8 @@ fun PlayerScreen(model: AppModel, session: Session, play: Screen.Play, onClose: 
         )
         if (live) Box(Modifier.fillMaxSize().clickable(remember { MutableInteractionSource() }, null) { bannerShown++ })
         if (buffering && !failed) CircularProgressIndicator(Modifier.align(Alignment.Center))
-        if (live && banner && !failed) InfoBar(session, item, 0, badges(player), rememberNow(), Modifier.align(Alignment.BottomCenter)) {
-            if (play.queue.size > 1) {
+        if (live && banner && !failed) InfoBar(session, item, 0, badges(player), rememberNow(), Modifier.align(Alignment.BottomCenter), { RecentRow(session, recents, recentAt, rememberNow(), ::jump) }) {
+            if (queue.size > 1) {
                 TextButton("Previous", { move(-1) })
                 TextButton("Next", { move(1) })
             }

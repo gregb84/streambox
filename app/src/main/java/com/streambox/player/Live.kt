@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -221,16 +222,20 @@ private fun Stage(
     var options by remember { mutableStateOf(false) }
     var info by remember { mutableIntStateOf(0) } // Bumped to show the info bar again.
     var infoShown by remember { mutableStateOf(false) }
+    var recentAt by remember { mutableIntStateOf(-1) } // Which recent channel in the info bar is highlighted, or -1 for none.
     var digits by remember { mutableStateOf("") }
     val okHeld = remember { booleanArrayOf(false, false) } // Pressed here; already handled as a long press.
     val stage = remember { FocusRequester() }
     val video = remember(tv) { movableContentOf { m: Modifier -> Video(tv, m, if (live.full) model.settings.picture else Picture.FIT) } }
 
+    val recents = session.recentBut(tv.channel, recentRoom())
+    val picking = live.full && infoShown && !listOpen && recentAt in recents.indices
+
     val dialog = menu != null || options
     LaunchedEffect(toGuide, live.full, dialog) { if (!groupsOpen && !dialog) stage.requestFocus() }
     LaunchedEffect(channels) { if (listOpen) listRow = channels.indexOfFirst { it.key == tv.channel?.key }.coerceAtLeast(0) }
     LaunchedEffect(listOpen, live.full) { if (!listOpen || !live.full) groupRow = -1 }
-    LaunchedEffect(info, live.full) { infoShown = live.full; if (live.full) { delay(4000); infoShown = false } }
+    LaunchedEffect(info, live.full) { infoShown = live.full; if (live.full) { delay(if (recentAt >= 0) 8000 else 4000); infoShown = false }; recentAt = -1 }
 
     fun play(index: Int) {
         val item = channels.getOrNull(index) ?: return
@@ -241,11 +246,13 @@ private fun Stage(
     fun zap(by: Int) {
         if (channels.isEmpty()) return
         play((row + by + channels.size) % channels.size)
+        recentAt = -1
         info++
     }
     fun jump(item: Item) {
         val index = channels.indexOfFirst { it.key == item.key }
         if (index >= 0) play(index) else { live.channel = item; tv.tune(item) }
+        recentAt = -1
         info++
     }
     fun jumpBack() { session.previous(tv.channel)?.let(::jump) }
@@ -287,11 +294,14 @@ private fun Stage(
         when {
             groupRow >= 0 -> groupRow = -1
             listOpen -> listOpen = false
+            picking -> { recentAt = -1; infoShown = false }
             live.full -> live.full = false
             groupsOpen -> closeGroups()
             else -> live.cursor = 0
         }
     }
+
+    fun marked() = if (picking) recents[recentAt] else channels.getOrNull(if (listOpen) listRow else row)
 
     fun onKey(key: Key): Boolean {
         val size = channels.size
@@ -311,10 +321,11 @@ private fun Stage(
             Key.ChannelUp, Key.PageUp -> if (live.full) zap(1) else live.row = maxOf(0, row - 8)
             Key.ChannelDown, Key.PageDown -> if (live.full) zap(-1) else live.row = minOf(maxOf(0, size - 1), row + 8)
             Key.DirectionLeft -> if (listOpen) groupRow = lines.place(here)
+                else if (picking) { recentAt--; info++ }
                 else if (live.full) { listRow = row; listOpen = true; infoShown = false } else moveTime(false)
-            Key.DirectionRight -> if (listOpen) listOpen = false else if (live.full) info++ else moveTime(true)
+            Key.DirectionRight -> if (listOpen) listOpen = false else if (live.full) { recentAt = if (infoShown) minOf(recentAt + 1, recents.lastIndex) else -1; info++ } else moveTime(true)
             Key.LastChannel -> jumpBack()
-            MenuKey -> menu = channels.getOrNull(if (listOpen) listRow else row)
+            MenuKey -> menu = marked()
             else -> return false
         }
         return true
@@ -328,6 +339,7 @@ private fun Stage(
     }
     fun onOk() = when {
         groupRow >= 0 -> pick(lines.getOrNull(groupRow))
+        picking -> jump(recents[recentAt])
         channels.isEmpty() -> retry()
         listOpen -> { play(listRow); listOpen = false; info++ }
         live.full -> if (tv.failed) tv.channel?.let(tv::tune) ?: Unit else if (infoShown) infoShown = false else info++
@@ -343,7 +355,7 @@ private fun Stage(
                     val down = e.type == KeyEventType.KeyDown
                     if (e.key == Key.DirectionCenter || e.key == Key.Enter || e.key == Key.NumPadEnter) {
                         if (down && e.repeats == 0) { okHeld[0] = true; okHeld[1] = false }
-                        else if (down && okHeld[0] && !okHeld[1]) { okHeld[1] = true; if (groupRow < 0) menu = channels.getOrNull(if (listOpen) listRow else row) }
+                        else if (down && okHeld[0] && !okHeld[1]) { okHeld[1] = true; if (groupRow < 0) menu = marked() }
                         else if (!down && okHeld[0]) { okHeld[0] = false; if (!okHeld[1]) onOk() }
                         true
                     } else if (digit(e.key) != null) {
@@ -356,7 +368,7 @@ private fun Stage(
             if (live.full) {
                 video(Modifier.fillMaxSize())
                 Box(Modifier.fillMaxSize().screenMouse { if (!infoShown && !listOpen) info++ }.pointerInput(tv) { detectTapGestures { if (listOpen) listOpen = false else if (tv.failed) tv.channel?.let(tv::tune) else if (infoShown) infoShown = false else info++ } })
-                if (infoShown && !listOpen) InfoBar(session, tv.channel, if (channels.getOrNull(row)?.key == tv.channel?.key) row + 1 else 0, tv.quality, now, Modifier.align(Alignment.BottomCenter)) {
+                if (infoShown && !listOpen) InfoBar(session, tv.channel, if (channels.getOrNull(row)?.key == tv.channel?.key) row + 1 else 0, tv.quality, now, Modifier.align(Alignment.BottomCenter), { RecentRow(session, recents, recentAt, now, ::jump) }) {
                     TextButton("Channels", { listRow = row; listOpen = true })
                     TextButton("Previous", { zap(-1) })
                     TextButton("Next", { zap(1) })
@@ -385,6 +397,13 @@ private fun Stage(
     menu?.let { ChannelMenu(model, session, tv, it, ::jump, { options = true }) { menu = null } }
     if (options) StreamOptions(model, tv.player) { options = false }
 }
+
+/** The channels watched last, apart from the one that is on. */
+internal fun Session.recentBut(playing: Item?, count: Int) = recent.filter { it.key != playing?.key }.take(count)
+
+/** How many recent channels fit side by side. */
+@Composable
+internal fun recentRoom() = (LocalConfiguration.current.screenWidthDp / 150).coerceIn(2, 6)
 
 private fun Session.previous(playing: Item?) = recent.firstOrNull { it.key != playing?.key }
 
@@ -513,33 +532,60 @@ private suspend fun LazyListState.reveal(row: Int) {
 }
 
 @Composable
-internal fun InfoBar(session: Session, channel: Item?, number: Int, quality: List<String>, now: Long, modifier: Modifier, buttons: @Composable () -> Unit) {
+internal fun InfoBar(session: Session, channel: Item?, number: Int, quality: List<String>, now: Long, modifier: Modifier, above: @Composable () -> Unit = {}, buttons: @Composable () -> Unit) {
     if (channel == null) return
     LaunchedEffect(channel.key) { session.loadSchedule(channel) }
     val p = session.onAt(channel, now)
     val next = session.schedules[channel.key]?.firstOrNull { it.start > now }
-    Row(
-        modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Transparent, Glass, Glass))).padding(start = 32.dp, end = 32.dp, top = 40.dp, bottom = 16.dp),
-        Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
-    ) {
-        Logo(channel.icon, Modifier.padding(end = 4.dp).size(72.dp, 54.dp).background(Panel, RoundedCornerShape(6.dp)).padding(6.dp))
-        Column(Modifier.weight(1f), Arrangement.spacedBy(2.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(if (number > 0) "$number   ${channel.name}" else channel.name, Modifier.weight(1f, false), color = Accent, fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                quality.forEach { Text(it, Modifier.background(Raised, RoundedCornerShape(3.dp)).padding(horizontal = 5.dp), color = Ink, fontSize = 10.sp, lineHeight = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1) }
+    Column(modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Transparent, Glass, Glass))).padding(start = 32.dp, end = 32.dp, top = 40.dp, bottom = 16.dp), Arrangement.spacedBy(12.dp)) {
+        above()
+        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+            Logo(channel.icon, Modifier.padding(end = 4.dp).size(72.dp, 54.dp).background(Panel, RoundedCornerShape(6.dp)).padding(6.dp))
+            Column(Modifier.weight(1f), Arrangement.spacedBy(2.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (number > 0) "$number   ${channel.name}" else channel.name, Modifier.weight(1f, false), color = Accent, fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    quality.forEach { Text(it, Modifier.background(Raised, RoundedCornerShape(3.dp)).padding(horizontal = 5.dp), color = Ink, fontSize = 10.sp, lineHeight = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1) }
+                }
+                Text(p?.title ?: "No information", color = Ink, fontSize = 17.sp, lineHeight = 21.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (p != null) Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(clock(p.start), color = Ink, fontSize = 12.sp, lineHeight = 16.sp)
+                    ProgressLine(p, now, Modifier.weight(1f, false).widthIn(max = 420.dp))
+                    Text(clock(p.stop), color = Ink, fontSize = 12.sp, lineHeight = 16.sp)
+                    Text("${(p.stop - now + 59) / 60} min left", color = Muted, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1)
+                }
+                if (next != null) Text("Next  ${clock(next.start)}  ${next.title}", color = Muted, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Text(p?.title ?: "No information", color = Ink, fontSize = 17.sp, lineHeight = 21.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (p != null) Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(clock(p.start), color = Ink, fontSize = 12.sp, lineHeight = 16.sp)
-                ProgressLine(p, now, Modifier.weight(1f, false).widthIn(max = 420.dp))
-                Text(clock(p.stop), color = Ink, fontSize = 12.sp, lineHeight = 16.sp)
-                Text("${(p.stop - now + 59) / 60} min left", color = Muted, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1)
-            }
-            if (next != null) Text("Next  ${clock(next.start)}  ${next.title}", color = Muted, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            // Buttons are for touch; a remote uses its arrow keys instead.
+            if (hasPointer()) buttons()
+            else Text(clock(now), Modifier.align(Alignment.Top), color = Ink, fontSize = 17.sp, lineHeight = 21.sp, fontWeight = FontWeight.Bold)
         }
-        // Buttons are for touch; a remote uses its arrow keys instead.
-        if (hasPointer()) buttons()
-        else Text(clock(now), Modifier.align(Alignment.Top), color = Ink, fontSize = 17.sp, lineHeight = 21.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+/** The channels watched last, in the info bar. The one at [at] is highlighted for the remote. */
+@Composable
+internal fun RecentRow(session: Session, channels: List<Item>, at: Int, now: Long, onPick: (Item) -> Unit) {
+    if (channels.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(if (hasPointer()) "Last watched" else "Last watched  ·  press right to choose", color = Muted, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            channels.forEachIndexed { i, channel -> key(channel.key) {
+                LaunchedEffect(Unit) { delay(200); session.loadSchedule(channel) }
+                val on = i == at
+                Row(
+                    Modifier.weight(1f).height(44.dp).background(if (on) Focus else Raised, RoundedCornerShape(6.dp))
+                        .pointerInput(channel) { detectTapGestures { onPick(channel) } }.padding(horizontal = 8.dp),
+                    Arrangement.spacedBy(8.dp), Alignment.CenterVertically,
+                ) {
+                    Logo(channel.icon, Modifier.size(32.dp, 28.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(channel.name, color = if (on) OnFocus else Ink, fontSize = 12.sp, lineHeight = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        session.onAt(channel, now)?.let { Text(it.title, color = if (on) OnFocus.copy(alpha = 0.68f) else Muted, fontSize = 10.sp, lineHeight = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    }
+                }
+            } }
+            repeat(recentRoom() - channels.size) { Spacer(Modifier.weight(1f)) } // Same width however many there are.
+        }
     }
 }
 

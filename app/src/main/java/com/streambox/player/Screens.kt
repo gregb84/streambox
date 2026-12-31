@@ -306,9 +306,8 @@ fun SignInScreen(model: AppModel) {
     var pass by rememberSaveable { mutableStateOf("") }
     var address by rememberSaveable { mutableStateOf("") }
     var name by rememberSaveable { mutableStateOf("") }
-    var pin by rememberSaveable { mutableStateOf("") }
-    val ready = user.isNotBlank() && pass.isNotBlank() && (address.isNotBlank() || !ownServers) && !model.busy && (pin.isEmpty() || pin.length == 4)
-    val submit = { if (ready) model.signIn(user, pass, name, pin, address) }
+    val ready = user.isNotBlank() && pass.isNotBlank() && (address.isNotBlank() || !ownServers) && !model.busy
+    val submit = { if (ready) model.signIn(user, pass, name, address) }
     Box(Modifier.fillMaxSize(), Alignment.TopCenter) {
         Column(Modifier.widthIn(max = 460.dp).verticalScroll(rememberScrollState()).padding(24.dp), Arrangement.spacedBy(12.dp)) {
             Brand()
@@ -317,8 +316,7 @@ fun SignInScreen(model: AppModel) {
             if (ownServers) ServerField(address, { address = it }, { u, p -> user = u; pass = p }, Modifier.startFocus())
             Field("Username", user, { user = it }, Modifier.startFocus(!ownServers))
             Field("Password", pass, { pass = it }, secret = true)
-            Field("Profile name (optional)", name, { name = it })
-            Field("4-digit PIN to lock this profile (optional)", pin, { v -> pin = v.filter(Char::isDigit).take(4) }, secret = true, digits = true, onDone = { submit() })
+            Field("Profile name (optional)", name, { name = it }, onDone = { submit() })
             model.error?.let { Text(it, color = Alert) }
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextButton("Sign in", { submit() }, selected = true, enabled = ready)
