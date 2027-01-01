@@ -1,5 +1,6 @@
 package com.streambox.player
 
+import com.google.gson.annotations.SerializedName
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
@@ -12,7 +13,11 @@ import okhttp3.OkHttpClient
 import java.io.IOException
 
 /** A film or series that was watched for a while. [id] is its IMDb number, if it was opened from an add-on. */
-data class Viewed(val key: String, val kind: Kind, val name: String, val id: String? = null, val year: Int? = null)
+// Version 1.37 saved these under the short names the Android build had given them.
+data class Viewed(
+    @SerializedName("key", alternate = ["a"]) val key: String, @SerializedName("kind", alternate = ["b"]) val kind: Kind, @SerializedName("name", alternate = ["c"]) val name: String,
+    @SerializedName("id", alternate = ["d"]) val id: String? = null, @SerializedName("year", alternate = ["e"]) val year: Int? = null,
+)
 
 /** What to watch after [name]. */
 class Because(val key: String, val name: String, val titles: List<Title>)

@@ -78,6 +78,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
@@ -706,16 +707,20 @@ fun GuideScreen(model: AppModel, session: Session, channel: Item) {
             val current = list.indexOfFirst { it.stop > now }.let { if (it < 0) list.lastIndex else it }
             val rows = model.settings.rowSize
             val thin = wide
+            val context = LocalContext.current
             CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides if (thin) 0.dp else 48.dp) { LazyColumn(state = rememberLazyListState(current), verticalArrangement = Arrangement.spacedBy(if (thin) 3.dp else 6.dp)) {
                 itemsIndexed(list) { i, p ->
                     val live = now in p.start until p.stop
                     val replay = p.archived && p.stop <= now
+                    val later = p.start > now
+                    val label = if (live) "On now" else if (replay) "Watch again" else if (!later) "" else if (session.isReminded(channel, p)) "Reminder set" else "Remind me"
                     Column {
                         if (i == 0 || day(list[i - 1].start) != day(p.start)) Text(day(p.start), Modifier.padding(vertical = if (thin) 5.dp else 8.dp), color = Accent, fontSize = if (thin) (rows.text + 1).sp else TextUnit.Unspecified, fontWeight = FontWeight.Bold)
                         // Stays focusable even when it can't be played, so a remote can scroll the guide.
                         Press({
                             if (live) model.open(Screen.Play(listOf(channel), 0))
                             else if (replay) model.open(Screen.Play(listOf(channel), 0, catchUp = p))
+                            else if (later) { session.toggleReminder(channel, p); askToNotify(context) }
                         }, Modifier.fillMaxWidth().startFocus(i == current), selected = live) {
                             if (thin) Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), Arrangement.spacedBy(12.dp)) {
                                 val size = rows.text.sp
@@ -726,10 +731,9 @@ fun GuideScreen(model: AppModel, session: Session, channel: Item) {
                                     // The programme the remote is on shows more of its description.
                                     if (p.description.isNotBlank()) Text(p.description, maxLines = if (LocalContentColor.current == OnFocus) 3 else 1, overflow = TextOverflow.Ellipsis, fontSize = (rows.text - 1).sp, lineHeight = (rows.text + 3).sp, color = soft)
                                 }
-                                if (live || replay) Text(if (live) "On now" else "Watch again", fontSize = (rows.text - 1).sp, lineHeight = height, color = soft, maxLines = 1)
+                                if (label.isNotEmpty()) Text(label, fontSize = (rows.text - 1).sp, lineHeight = height, color = soft, maxLines = 1)
                             } else Column(Modifier.padding(12.dp)) {
-                                val tag = if (live) "   On now" else if (replay) "   Watch again" else ""
-                                Text("${clock(p.start)} – ${clock(p.stop)}$tag", fontSize = 13.sp, color = soft)
+                                Text("${clock(p.start)} – ${clock(p.stop)}   $label", fontSize = 13.sp, color = soft)
                                 Text(p.title, fontWeight = FontWeight.Medium)
                                 if (p.description.isNotBlank()) Text(p.description, maxLines = 3, overflow = TextOverflow.Ellipsis, fontSize = 13.sp, color = soft)
                             }
@@ -954,6 +958,7 @@ fun StreamBox(model: AppModel, onExit: () -> Unit) {
             // Never on top of something being watched full screen.
             val watching = screen is Screen.Play || (screen is Screen.Home && session?.live?.full == true)
             model.update?.let { if (!watching) UpdateDialog(model, it) }
+            session?.let { if (screen !is Screen.Profiles && screen !is Screen.SignIn) ReminderPopup(model, it) }
         }
     }
 }

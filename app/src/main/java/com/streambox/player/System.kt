@@ -1,16 +1,24 @@
 package com.streambox.player
 
+import android.Manifest
+import android.app.Activity
+import android.app.AlarmManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.ui.graphics.asImageBitmap
 import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import androidx.compose.runtime.getValue
@@ -110,10 +118,55 @@ internal fun askToOpenAtStart(context: Context): String {
     }
 }
 
+/** Every profile's, found without unlocking the profiles themselves. */
+private fun everyReminder(context: Context, store: Store) =
+    context.getSharedPreferences("streambox", Context.MODE_PRIVATE).all.keys.filter { it.startsWith("reminders:") }.flatMap { store.reminders(it.substringAfter(':')) }
+
+/** Has Android wake the app for the next reminder, for when it isn't open. */
+internal fun scheduleReminders(context: Context, store: Store) {
+    val alarms = context.getSystemService(AlarmManager::class.java) ?: return
+    val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    val intent = PendingIntent.getBroadcast(context, 1, Intent(context, ReminderReceiver::class.java), flags)
+    val now = System.currentTimeMillis()
+    // Those already being announced are left to the one that is open.
+    val next = everyReminder(context, store).map { (it.start - REMIND_BEFORE) * 1000 }.filter { it > now }.minOrNull() ?: return alarms.cancel(intent)
+    if (Build.VERSION.SDK_INT < 31 || alarms.canScheduleExactAlarms()) alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, intent)
+    else alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, intent)
+}
+
+/** From Android 13 notifications need permission. Without it, reminders only show while the app is open. */
+internal fun askToNotify(context: Context) {
+    val activity = context as? Activity ?: return
+    if (Build.VERSION.SDK_INT >= 33 && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+        activity.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+}
+
+/** A programme is about to start. While the app is on the screen, it asks there instead. */
+class ReminderReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val store = (context.applicationContext as StreamBoxApp).store
+        val now = System.currentTimeMillis() / 1000
+        if (!MainActivity.showing) everyReminder(context, store).filter { it.start - REMIND_BEFORE <= now + 5 && it.start > now - 600 }.forEach { tell(context, it) }
+        scheduleReminders(context, store)
+    }
+
+    private fun tell(context: Context, r: Reminder) {
+        val text = "${clock(r.start)} on ${r.channel.name}"
+        val open = PendingIntent.getActivity(context, 2, Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val notices = context.getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= 26) notices?.createNotificationChannel(NotificationChannel("reminders", "Programme reminders", NotificationManager.IMPORTANCE_HIGH))
+        @Suppress("DEPRECATION") val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(context, "reminders") else Notification.Builder(context).setPriority(Notification.PRIORITY_HIGH).setDefaults(Notification.DEFAULT_ALL)
+        notices?.notify(r.hashCode(), builder.setSmallIcon(R.drawable.ic_bell).setContentTitle(r.title).setContentText(text).setContentIntent(open).setAutoCancel(true).build())
+        // Most TVs don't show notifications over what is on.
+        if (!context.packageManager.hasSystemFeature("android.hardware.touchscreen")) Toast.makeText(context.applicationContext, "${r.title}: $text", Toast.LENGTH_LONG).show()
+    }
+}
+
 /** Opens the app when the device starts, if the user turned that on. */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        (context.applicationContext as StreamBoxApp).let { scheduleReminders(it, it.store) } // Android forgets these when it restarts.
         if (!(context.applicationContext as StreamBoxApp).store.settings.startOnBoot) return
         context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra(EXTRA_BOOT, true))
     }

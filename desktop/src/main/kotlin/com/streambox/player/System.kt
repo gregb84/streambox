@@ -154,6 +154,9 @@ internal fun profileKey(): SecretKey {
 }
 
 internal fun askToOpenAtStart(@Suppress("UNUSED_PARAMETER") context: Context) = ""
+/** On a PC reminders only show while StreamBox is open. */
+internal fun scheduleReminders(@Suppress("UNUSED_PARAMETER") context: Context, @Suppress("UNUSED_PARAMETER") store: Store) = Unit
+internal fun askToNotify(@Suppress("UNUSED_PARAMETER") context: Context) = Unit
 internal fun ffmpegVersion(): String? = null
 
 /** The panel only offers Android builds. On a PC the folder is replaced by hand. */

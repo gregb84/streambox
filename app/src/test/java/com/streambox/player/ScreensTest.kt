@@ -360,6 +360,125 @@ class ScreensTest {
         }
     }
 
+    /** Now, and then something each hour. */
+    private fun hourly() {
+        val plain = one.dispatcher
+        val now = System.currentTimeMillis() / 1000
+        one.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = if (request.requestUrl!!.queryParameter("action") != "get_simple_data_table") plain.dispatch(request)
+                else MockResponse().setBody((0..5).joinToString(",", """{"epg_listings":[""", "]}") { """{"title":"Programme $it","start":"","start_timestamp":"${now + it * 3600 - 600}","stop_timestamp":"${now + it * 3600 + 3000}"}""" })
+        }
+    }
+
+    @Test fun remindersAreSetInTheGuide() {
+        hourly()
+        val s = session()
+        show { HomeScreen(model, s) }
+        waitFor("Programme 1")
+        val on = s.live.channel
+        press(KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER)
+        waitFor("Remind me")
+        picture("reminder-menu")
+        rule.onNodeWithText("Remind me").performClick()
+        rule.waitForIdle()
+        assertEquals(listOf("Programme 1"), app.store.reminders("p").map { it.title })
+        assertEquals("OK on something still to come doesn't change the channel or fill the screen", on to false, s.live.channel to s.live.full)
+        picture("reminder-set")
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        waitFor("Remove reminder")
+        rule.onNodeWithText("Remove reminder").performClick()
+        rule.waitForIdle()
+        assertEquals(emptyList<Reminder>(), s.reminders)
+    }
+
+    @Test fun remindersAreSetInTheSchedule() {
+        hourly()
+        val s = session()
+        val channel = runBlocking { s.items(Kind.LIVE, "s1:ann/1").single() }
+        show { GuideScreen(model, s, channel) }
+        waitFor("On now")
+        press(KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_CENTER)
+        waitFor("Reminder set")
+        picture("reminder-schedule")
+        assertEquals("Programme 1", s.reminders.single().title)
+    }
+
+    @Test fun reminderComesUpAndIsForgotten() {
+        val s = session()
+        val channel = runBlocking { s.items(Kind.LIVE, "s1:ann/2").single() }
+        val now = System.currentTimeMillis() / 1000
+        s.toggleReminder(channel, Programme("Later", "", "", now + 3600, now + 7200, false))
+        s.toggleReminder(channel, Programme("The match", "", "", now + 30, now + 3600, false))
+        show { ReminderPopup(model, s) }
+        waitFor("The match")
+        waitFor("on One channel 2")
+        picture("reminder-popup")
+        rule.onNodeWithText("Dismiss").performClick()
+        rule.waitForIdle()
+        assertEquals(0, rule.onAllNodesWithText("The match").fetchSemanticsNodes().size)
+        assertEquals(listOf("Later"), app.store.reminders("p").map { it.title })
+    }
+
+    @Test fun androidRemindsWhenTheAppIsClosed() {
+        val s = session()
+        val channel = runBlocking { s.items(Kind.LIVE, "s1:ann/2").single() }
+        val now = System.currentTimeMillis() / 1000
+        val alarms = org.robolectric.Shadows.shadowOf(app.getSystemService(android.app.AlarmManager::class.java))
+        s.toggleReminder(channel, Programme("Later", "", "", now + 3600, now + 7200, false))
+        assertEquals((now + 3540) * 1000, alarms.scheduledAlarms.single().triggerAtMs)
+        s.toggleReminder(channel, Programme("The match", "", "", now + 30, now + 3600, false))
+        ReminderReceiver().onReceive(app, android.content.Intent())
+        val shown = org.robolectric.Shadows.shadowOf(app.getSystemService(android.app.NotificationManager::class.java)).allNotifications
+        assertEquals(listOf("The match"), shown.map { it.extras.getString("android.title") })
+        assertEquals("The next one is still to come", (now + 3540) * 1000, alarms.scheduledAlarms.single().triggerAtMs)
+    }
+
+    @Test fun pausesLiveTvWithTheRemote() {
+        val s = session()
+        s.live.full = true
+        show { HomeScreen(model, s) }
+        rule.waitUntil(15_000) { s.live.channel != null }
+        press(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+        waitFor("Paused")
+        picture("paused")
+        press(KeyEvent.KEYCODE_MENU)
+        waitFor("Carry on watching")
+        waitFor("Back to live")
+        picture("paused-menu")
+        rule.onNodeWithText("Back to live").performClick()
+        rule.waitForIdle()
+        assertEquals(0, rule.onAllNodesWithText("Paused", substring = true).fetchSemanticsNodes().size)
+        press(KeyEvent.KEYCODE_MEDIA_PAUSE)
+        waitFor("Paused")
+        press(KeyEvent.KEYCODE_DPAD_CENTER) // OK carries on too.
+        assertEquals(0, rule.onAllNodesWithText("Paused", substring = true).fetchSemanticsNodes().size)
+    }
+
+    /** The real player, as far as it goes without a screen: it finds the sound and picture in a recording still being made. */
+    @Test fun playerReadsARecording() {
+        val clip = System.getenv("STREAMBOX_MEDIA")?.let { File(it, "sd.ts") }
+        org.junit.Assume.assumeTrue(clip?.exists() == true)
+        val spool = Spool(File(app.cacheDir, "spool"), 1L shl 30)
+        kotlin.concurrent.thread { clip!!.inputStream().use { f -> val b = ByteArray(100_000); while (true) { val n = f.read(b); if (n < 0) break; spool.write(b, n); Thread.sleep(20) } } }
+        lateinit var player: androidx.media3.exoplayer.ExoPlayer
+        rule.runOnUiThread { player = newPlayer(rule.activity, Settings()); player.playWhenReady = false; player.setMediaSource(recorded(spool)); player.prepare() }
+        var kinds = emptyList<Int>()
+        try {
+            rule.waitUntil(15_000) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                rule.runOnUiThread { kinds = player.currentTracks.groups.map { it.type }; assertEquals(null, player.playerError) }
+                kinds.size >= 2
+            }
+        } finally { rule.runOnUiThread { player.release() } }
+        assertTrue(androidx.media3.common.C.TRACK_TYPE_VIDEO in kinds && androidx.media3.common.C.TRACK_TYPE_AUDIO in kinds)
+        spool.close()
+    }
+
+    @Test fun readsHistoryFromTheVersionThatShortenedIt() {
+        val old = com.google.gson.Gson().fromJson("""{"a":"MOVIE:1","b":"MOVIE","c":"Film","e":2020}""", Viewed::class.java)
+        assertEquals(Viewed("MOVIE:1", Kind.MOVIE, "Film", year = 2020), old)
+    }
+
     @Test fun fullScheduleIsCompact() {
         val plain = one.dispatcher
         one.dispatcher = object : Dispatcher() {

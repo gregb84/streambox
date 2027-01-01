@@ -380,6 +380,21 @@ class Session(profile: Profile, val allSources: List<Source>, /** Logins that fa
         }
     }
 
+    // ---- Reminders
+
+    private var allReminders by mutableStateOf(store.reminders(profile.id).filter { it.stop > System.currentTimeMillis() / 1000 })
+    val reminders get() = allReminders
+
+    fun isReminded(channel: Item, p: Programme) = allReminders.any { it.channel.key == channel.key && it.start == p.start }
+
+    fun toggleReminder(channel: Item, p: Programme) = setReminders(
+        if (isReminded(channel, p)) allReminders.filter { it.channel.key != channel.key || it.start != p.start }
+        else (allReminders + Reminder(channel, p.title, p.start, p.stop)).sortedBy { it.start },
+    )
+
+    fun forget(reminder: Reminder) = setReminders(allReminders - reminder)
+    private fun setReminders(all: List<Reminder>) { allReminders = all; store.setReminders(profile.id, all) }
+
     fun isFavourite(item: Item) = allFavourites.any { it.key == item.key }
 
     fun toggleFavourite(item: Item) {
@@ -552,10 +567,23 @@ class AppModel(private val app: StreamBoxApp) : ViewModel() {
     private var declined = 0 // Build the user said "Later" to since the app opened.
 
     init {
+        viewModelScope.launch(Dispatchers.IO) { LivePause.folder(app.cacheDir).deleteRecursively() } // Left behind if the app was ended while live TV was paused.
+        scheduleReminders(app, store)
         if (!ownServers) viewModelScope.launch { try { servers() } catch (_: IOException) { } }
     }
 
     fun open(screen: Screen) { error = null; stack.add(screen) }
+
+    /** Switches to [channel] in Live TV, from wherever the user is. */
+    fun watch(channel: Item) {
+        val live = session?.live ?: return
+        while (stack.size > 1) stack.removeAt(stack.lastIndex)
+        session?.section = Section.LIVE
+        live.channel = channel
+        live.wanted = channel
+        live.cursor = 0
+        live.full = true
+    }
 
     private val introDb = IntroDb(quickHttp)
     val recommendations = Recommendations(quickHttp)

@@ -528,6 +528,65 @@ class PcTest {
         assertTrue(asked.any { "/3.m3u8" in it }, "It should try the other format too")
     }
 
+    /** With the real player: the picture stays, the channel is recorded, and playing goes on from there. */
+    @Test fun pausesLiveTv() {
+        assumeTrue("Set STREAMBOX_MEDIA to a folder of clips", media?.isDirectory == true)
+        val s = signIn()
+        until("a live picture") { Sound.players.isNotEmpty() && player.frame != null }
+        press(Key.Enter)
+        run(2000)
+        val recordings = LivePause.folder(app.cacheDir)
+        fun size() = recordings.walk().filter { it.isFile }.sumOf { it.length() }
+        val before = asked.count { "/1.ts" in it }
+        press(Key.Spacebar)
+        run(3000)
+        assertTrue(ui { player.frame != null && !player.active && player.holding }, "The last picture should stay")
+        assertEquals(before + 1, asked.count { "/1.ts" in it }, "One new connection, to record")
+        val early = size()
+        assertTrue(early > 100_000, "Only $early bytes recorded")
+        picture("live-paused")
+        press(Key.Spacebar)
+        until("the recording to play") { player.playing && player.position > 0 && player.frame != null }
+        run(1500)
+        press(Key.DirectionRight)
+        picture("live-behind")
+        press(Key.Spacebar) // Again, this time in the recording.
+        run(1500)
+        val at = ui { player.position }
+        run(1000)
+        assertEquals(at, ui { player.position }, "Paused in the recording")
+        press(Key.Enter) // Enter carries on too.
+        until("it to carry on") { player.position > at }
+        press(MenuKey)
+        picture("live-pause-menu")
+        press(Key.Escape)
+        assertEquals(before + 1, asked.count { "/1.ts" in it }, "Still the same connection")
+        press(Key.Escape); press(Key.DirectionDown); press(Key.Enter) // Another channel.
+        until("the other channel") { s.live.channel?.name == "Old 4:3 channel" && player.frame != null }
+        assertEquals(0, size(), "The recording is thrown away")
+    }
+
+    @Test fun clickingAProgrammeSetsAReminder() {
+        val s = signIn()
+        until("the guide") { s.live.channel != null && s.schedules.isNotEmpty() }
+        run(800)
+        click(1150, 300)
+        picture("reminder-menu")
+        press(Key.Enter)
+        assertEquals(1, ui { s.reminders.size })
+        picture("reminder-set")
+        val channel = channel(50)
+        val now = System.currentTimeMillis() / 1000
+        ui { s.section = Section.MOVIES; s.toggleReminder(channel, Programme("The match", "", "", now + 20, now + 3000, false)) }
+        run(6000)
+        picture("reminder-popup")
+        press(Key.Enter)
+        until("the channel") { s.section == Section.LIVE && s.live.channel?.key == channel.key && s.live.full }
+        run(500)
+        press(Key.Escape)
+        assertTrue(ui { !s.live.full }, "The keys still work afterwards")
+    }
+
     /** The clip is grey with a red line along the top, blue along the bottom and green down the right. */
     @Test fun showsTheWholePictureAndNothingElse() {
         assumeTrue("Set STREAMBOX_MEDIA to a folder of clips", media?.isDirectory == true)

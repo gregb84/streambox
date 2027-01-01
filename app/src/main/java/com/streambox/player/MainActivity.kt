@@ -19,4 +19,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge(bars, bars)
         setContent { StreamBox(model, onExit = ::finish) }
     }
+
+    override fun onStart() { super.onStart(); showing = true }
+    override fun onStop() { super.onStop(); showing = false }
+
+    companion object { /** On the screen now. */ internal var showing = false; private set }
 }

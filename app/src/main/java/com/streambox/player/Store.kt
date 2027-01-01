@@ -80,7 +80,7 @@ data class Arrangement(val order: List<String> = emptyList(), val hidden: Set<St
 }
 
 /** Profiles hold logins, so they are encrypted with a key that never leaves the device. */
-class Store(context: Context) {
+class Store(private val context: Context) {
     private val prefs = context.getSharedPreferences("streambox", Context.MODE_PRIVATE)
     private val gson = Gson()
 
@@ -157,11 +157,14 @@ class Store(context: Context) {
     fun history(profile: String): List<Viewed>? = prefs.getString("history:$profile", null)?.let { read("history:$profile", object : TypeToken<List<Viewed>>() {}) }
     fun setHistory(profile: String, items: List<Viewed>) = write("history:$profile", items)
 
-    fun forget(profile: String) = prefs.edit().run {
-        listOf("fav", "seen", "recent", "last", "folded", "discover", "watched", "history").forEach { remove("$it:$profile") }
+    fun reminders(profile: String): List<Reminder> = read("reminders:$profile", object : TypeToken<List<Reminder>>() {})
+    fun setReminders(profile: String, items: List<Reminder>) { write("reminders:$profile", items); scheduleReminders(context, this) }
+
+    fun forget(profile: String) { prefs.edit().run {
+        listOf("fav", "seen", "recent", "last", "folded", "discover", "watched", "history", "reminders").forEach { remove("$it:$profile") }
         Kind.entries.forEach { remove("groups:$profile:$it") }
         apply()
-    }
+    }; scheduleReminders(context, this) }
 
     private fun <T> read(key: String, type: TypeToken<List<T>>): List<T> =
         prefs.getString(key, null)?.let { gson.fromJson<List<T>>(it, type.type) } ?: emptyList()

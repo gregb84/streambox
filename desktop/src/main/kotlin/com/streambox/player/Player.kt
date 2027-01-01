@@ -55,6 +55,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.ui.platform.LocalContext
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
+import kotlin.concurrent.thread
 
 // The Windows counterpart of the Android file with the same name. It plays through VLC.
 
@@ -63,6 +70,29 @@ private const val MAX_RETRIES = 5
 /** The window decides its own size on a PC. */
 @Composable
 fun Immersive(@Suppress("UNUSED_PARAMETER") on: Boolean) = Unit
+
+/** Hands a recording that is still being made to VLC, as if it were a channel, at an address only this PC can reach. */
+internal class Relay(private val spool: Spool) {
+    private val door = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 1000 }
+    val url = "http://127.0.0.1:${door.localPort}/live.ts"
+
+    init {
+        thread(isDaemon = true, name = "relay") {
+            door.use { while (!spool.closed) { val guest = try { it.accept() } catch (_: SocketTimeoutException) { continue } catch (_: IOException) { break }; thread(isDaemon = true, name = "relay guest") { serve(guest) } } }
+        }
+    }
+
+    private fun serve(guest: Socket) = try {
+        guest.use {
+            val asked = it.getInputStream().bufferedReader()
+            while (!asked.readLine().isNullOrEmpty()) Unit
+            val out = it.getOutputStream()
+            out.write("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n".toByteArray())
+            val buffer = ByteArray(64 * 1024)
+            while (true) { val n = spool.read(buffer, 0, buffer.size); if (n < 0) break; out.write(buffer, 0, n) }
+        }
+    } catch (_: IOException) { } // VLC hung up.
+}
 
 // ---------------------------------------------------------------- Films, episodes and catch-up
 
@@ -90,6 +120,8 @@ fun PlayerScreen(model: AppModel, session: Session, play: Screen.Play, onClose: 
     var dragged by remember { mutableStateOf<Float?>(null) } // Where the time bar is being dragged to.
 
     val player = remember { VlcPlayer(model.settings) }
+    val app = LocalContext.current as StreamBoxApp
+    val pause = remember { LivePause(app.http, LivePause.folder(app.cacheDir)) }
 
     val left = remember { booleanArrayOf(false) } // Moved on to another link; nothing more to save for this one.
     fun save(done: Boolean = false) {
@@ -130,12 +162,21 @@ fun PlayerScreen(model: AppModel, session: Session, play: Screen.Play, onClose: 
         play.link?.let { return player.open(it.url, from, it.headers) }
         val api = session.api(item)
         if (api == null) { failed = true; return }
+        if (live) pause.source()?.let { return player.open(Relay(it).url) }
         player.open(when {
             play.catchUp != null -> api.catchUpUrl(item.id, play.catchUp)
             live -> api.liveUrl(item.id, hls)
             else -> api.videoUrl(item)
         }, from)
     }
+    fun hold() {
+        val api = session.api(item)
+        if (!live || failed || pause.paused || api == null || !pause.possible()) return
+        if (pause.recording != null) { player.pause(true); player.holding = true } else player.freeze()
+        pause.hold({ api.liveUrl(item.id, it) }, hls)
+    }
+    fun carryOn() { if (pause.paused) { pause.carryOn(); player.holding = false; if (player.active) player.pause(false) else start(0) } }
+    fun goLive() { pause.drop(); start(0) }
     fun move(by: Int) {
         if (queue.size < 2) return
         index = (index + by + queue.size) % queue.size
@@ -151,7 +192,7 @@ fun PlayerScreen(model: AppModel, session: Session, play: Screen.Play, onClose: 
         shown++
     }
     BackHandler(picking) { recentAt = -1; controls = false }
-    fun toggle() { player.pause(player.playing); shown++ }
+    fun toggle() { if (!live) player.pause(player.playing) else if (pause.paused) carryOn() else hold(); shown++ }
     fun skip(by: Long) { if (player.duration > 0) player.seek(player.position + by); shown++ }
 
     DisposableEffect(index) {
@@ -165,6 +206,7 @@ fun PlayerScreen(model: AppModel, session: Session, play: Screen.Play, onClose: 
     }
 
     LaunchedEffect(index) {
+        pause.drop()
         if (live) session.lastKey = item.key
         start(if (live || play.catchUp != null || (play.restart && index == play.index)) 0
             // Links stop working after a while, so the place counts for any link to the same thing.
@@ -177,10 +219,11 @@ fun PlayerScreen(model: AppModel, session: Session, play: Screen.Play, onClose: 
 
     LaunchedEffect(index, broken) {
         if (broken == 0) return@LaunchedEffect
+        pause.stumbled()
         if (!live || retries >= MAX_RETRIES) { failed = true; return@LaunchedEffect }
         delay(if (retries == 0) 300 else 2000)
         // Some providers only allow one of the two live formats, so alternate until one works.
-        if (retries > 0) hls = !hls
+        if (retries > 0 && pause.recording == null) hls = !hls
         retries++
         start(0)
     }
@@ -201,7 +244,7 @@ fun PlayerScreen(model: AppModel, session: Session, play: Screen.Play, onClose: 
     LaunchedEffect(finished) { if (finished && byItself()) playNext() }
     LaunchedEffect(index) { if (!live) while (true) { delay(1000); if (player.duration > 0 && player.position > player.duration * 8 / 10) lookAhead(); offering = !declined && (nearEnd(player.position, player.duration) || credits?.covers(player.position) == true) && (offering || !options) && upNext() != null } }
     LaunchedEffect(shown, player.playing, dragged != null) { controls = true; if ((player.playing || live) && dragged == null) { delay(if (recentAt >= 0) 8000 else 4000); controls = false; recentAt = -1 } }
-    DisposableEffect(Unit) { onDispose { saveCurrent(); player.release() } }
+    DisposableEffect(Unit) { onDispose { saveCurrent(); pause.drop(); player.release() } }
 
     val focus = remember { FocusRequester() }
     LaunchedEffect(index, failed, finished, options, offering) { if (!failed && !finished && !options && !offering) focus.requestFocus() }
@@ -216,7 +259,7 @@ fun PlayerScreen(model: AppModel, session: Session, play: Screen.Play, onClose: 
                 Key.DirectionDown, Key.PageUp -> ({ if (live) move(1) else Sound.change(-5) })
                 Key.DirectionLeft -> ({ if (live) { if (picking) recentAt--; shown++ } else skip(-10_000) })
                 Key.DirectionRight -> ({ if (live) { recentAt = if (controls) minOf(recentAt + 1, recents.lastIndex) else -1; shown++ } else skip(10_000) })
-                Key.Enter, Key.NumPadEnter, Key.Spacebar -> ({ val s = skip; if (s != null && e.key != Key.Spacebar) { if (e.repeats == 0) pass(s) } else if (picking) jump(recents[recentAt]) else if (live) shown++ else if (e.repeats == 0) toggle() })
+                Key.Enter, Key.NumPadEnter, Key.Spacebar -> ({ val s = skip; if (s != null && e.key != Key.Spacebar) { if (e.repeats == 0) pass(s) } else if (picking && e.key != Key.Spacebar) jump(recents[recentAt]) else if (live && e.key != Key.Spacebar) { carryOn(); shown++ } else if (e.repeats == 0) toggle() })
                 else -> null
             }
             if (action != null && e.type == KeyEventType.KeyDown) action()
@@ -224,11 +267,13 @@ fun PlayerScreen(model: AppModel, session: Session, play: Screen.Play, onClose: 
         }.focusRequester(focus).focusable(),
     ) {
         Picture(player, if (live) model.settings.picture else Picture.FIT, Modifier.fillMaxSize())
-        Box(Modifier.fillMaxSize().screenMouse { shown++ }.clickable(remember { MutableInteractionSource() }, null) { if (live) shown++ else toggle() }.focusProperties { canFocus = false })
+        Box(Modifier.fillMaxSize().screenMouse { shown++ }.clickable(remember { MutableInteractionSource() }, null) { if (live) { carryOn(); shown++ } else toggle() }.focusProperties { canFocus = false })
         if (player.buffering && !failed) CircularProgressIndicator(Modifier.align(Alignment.Center))
 
+        if (live && !failed) PauseBadge(pause, Modifier.align(Alignment.TopStart)) { carryOn() }
         val over = controls && !failed && !finished
-        if (live && over) InfoBar(session, item, 0, player.quality, rememberNow(), Modifier.align(Alignment.BottomCenter), { RecentRow(session, recents, recentAt, rememberNow(), ::jump) }) {
+        if (live && over) InfoBar(session, item, 0, player.quality, rememberNow(), Modifier.align(Alignment.BottomCenter), { RecentRow(session, recents, recentAt, rememberNow(), ::jump) }, pause.behind) {
+            PauseButton(pause, ::hold, ::carryOn, ::goLive) { shown++ }
             if (queue.size > 1) {
                 MouseButton("Previous") { move(-1) }
                 MouseButton("Next") { move(1) }
@@ -296,9 +341,10 @@ private fun Bar(value: Float, modifier: Modifier, enabled: Boolean, onChange: (F
 // ---------------------------------------------------------------- Live TV
 
 /** Plays one live channel at a time and reconnects when a stream drops. */
-class LivePlayer(private val api: (Item) -> Xtream?, private val scope: CoroutineScope, settings: Settings) {
+class LivePlayer(app: StreamBoxApp, private val api: (Item) -> Xtream?, private val scope: CoroutineScope, settings: Settings) {
     private var hls = settings.hls
     val player = VlcPlayer(settings)
+    val pause = LivePause(app.http, LivePause.folder(app.cacheDir))
     var channel by mutableStateOf<Item?>(null); private set
     private var waiting by mutableStateOf(false) // Between attempts.
     val buffering get() = waiting || player.buffering
@@ -315,14 +361,35 @@ class LivePlayer(private val api: (Item) -> Xtream?, private val scope: Coroutin
     }
 
     fun tune(item: Item) {
-        if (item.key == channel?.key && !failed && (player.active || waiting)) return
+        if (item.key == channel?.key && !failed && (pause.recording != null || player.active || waiting)) return
+        pause.drop()
         channel = item
         retries = 0
         start()
     }
 
-    fun stop() { job?.cancel(); waiting = false; player.stop() }
-    fun release() { job?.cancel(); player.release() }
+    fun stop() { job?.cancel(); waiting = false; pause.drop(); player.stop() }
+    fun release() { job?.cancel(); pause.drop(); player.release() }
+
+    /** Pauses. The first time, recording takes over from the player, as many providers only allow one connection. */
+    fun hold() {
+        val item = channel ?: return
+        val server = api(item) ?: return
+        if (failed || pause.paused || !pause.possible()) return
+        job?.cancel()
+        waiting = false
+        if (pause.recording != null && player.active) { player.pause(true); player.holding = true } else player.freeze()
+        pause.hold({ server.liveUrl(item.id, it) }, hls)
+    }
+
+    fun carryOn() {
+        if (!pause.paused) return
+        pause.carryOn()
+        player.holding = false
+        if (player.active) player.pause(false) else start()
+    }
+
+    fun goLive() { pause.drop(); retries = 0; start() }
 
     private fun start() {
         job?.cancel()
@@ -330,16 +397,17 @@ class LivePlayer(private val api: (Item) -> Xtream?, private val scope: Coroutin
         val item = channel!!
         val server = api(item)
         failed = server == null
-        if (server != null) player.open(server.liveUrl(item.id, hls))
+        if (server != null) player.open(pause.source()?.let { Relay(it).url } ?: server.liveUrl(item.id, hls))
     }
 
     private fun reconnect() {
+        pause.stumbled()
         if (retries >= MAX_RETRIES) { failed = true; waiting = false; return }
         job?.cancel()
         waiting = true
         job = scope.launch {
             delay(if (retries == 0) 300 else 2000)
-            if (retries > 0) hls = !hls // Some providers only allow one of the two formats.
+            if (retries > 0 && pause.recording == null) hls = !hls // Some providers only allow one of the two formats.
             retries++
             start()
         }
@@ -351,7 +419,8 @@ class LivePlayer(private val api: (Item) -> Xtream?, private val scope: Coroutin
 fun rememberLivePlayer(model: AppModel, session: Session): LivePlayer {
     val scope = rememberCoroutineScope()
     val settings = model.settings
-    val tv = remember(session, settings.buffer, settings.hls, settings.englishAudio) { LivePlayer({ session.api(it) }, scope, settings) }
+    val app = LocalContext.current as StreamBoxApp
+    val tv = remember(session, settings.buffer, settings.hls, settings.englishAudio) { LivePlayer(app, { session.api(it) }, scope, settings) }
     DisposableEffect(tv) { onDispose { tv.release() } }
     return tv
 }
@@ -362,6 +431,7 @@ internal fun Video(tv: LivePlayer, modifier: Modifier, picture: Picture = Pictur
         Picture(tv.player, picture, Modifier.fillMaxSize())
         if (tv.failed) Text("This channel isn't playing right now.\nClick or press Enter to try again.", Modifier.align(Alignment.Center).padding(12.dp), color = Ink)
         else if (tv.buffering) CircularProgressIndicator(Modifier.align(Alignment.Center))
+        PauseBadge(tv.pause, Modifier.align(Alignment.TopStart), tv::carryOn)
     }
 }
 

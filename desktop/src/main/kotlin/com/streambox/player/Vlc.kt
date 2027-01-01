@@ -104,6 +104,9 @@ class VlcPlayer(private val settings: Settings) {
     var buffering by mutableStateOf(false); private set
     var playing by mutableStateOf(false); private set
 
+    /** Live TV is paused. The screen stays on, so the PC doesn't go to sleep while it is being recorded. */
+    var holding by mutableStateOf(false)
+
     /** False before anything was opened, and after stopping or failing. */
     var active = false; private set
     var position by mutableLongStateOf(0); private set
@@ -269,10 +272,14 @@ class VlcPlayer(private val settings: Settings) {
     }
 
     private fun clear() {
+        holding = false
         ready = false; proportion = 0f; playing = false; buffering = false; position = 0; duration = 0
         quality = emptyList(); audioTracks = emptyList(); textTracks = emptyList()
         frame.also { frame = null }?.close()
     }
+
+    /** Stops, but leaves the last picture on the screen. */
+    fun freeze() { turn++; active = false; playing = false; buffering = false; holding = true; ask { vlc.controls().stop() } }
 
     fun stop() { turn++; active = false; clear(); ask { vlc.controls().stop() } }
 
@@ -332,10 +339,11 @@ class VlcPlayer(private val settings: Settings) {
 /** The picture, on black. */
 @Composable
 fun Picture(player: VlcPlayer, picture: Picture, modifier: Modifier) {
-    LaunchedEffect(player.playing) {
-        if (!WINDOWS) { if (player.playing) (if (MAC) MacAwake() else LinuxAwake()).use { awaitCancellation() }; return@LaunchedEffect }
+    val awake = player.playing || player.holding
+    LaunchedEffect(awake) {
+        if (!WINDOWS) { if (awake) (if (MAC) MacAwake() else LinuxAwake()).use { awaitCancellation() }; return@LaunchedEffect }
         // Keeps the screen on. Windows wants reminding.
-        while (player.playing) { Kernel32.INSTANCE.SetThreadExecutionState(WinBase.ES_DISPLAY_REQUIRED or WinBase.ES_SYSTEM_REQUIRED); delay(30_000) }
+        while (awake) { Kernel32.INSTANCE.SetThreadExecutionState(WinBase.ES_DISPLAY_REQUIRED or WinBase.ES_SYSTEM_REQUIRED); delay(30_000) }
     }
     Canvas(modifier.background(Color.Black).clipToBounds()) {
         val image = player.frame ?: return@Canvas

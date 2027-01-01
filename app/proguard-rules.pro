@@ -24,4 +24,6 @@
 -keep class com.streambox.player.RowSize { *; }
 -keep class com.streambox.player.PosterSize { *; }
 -keep class com.streambox.player.LastChannel { *; }
+-keep class com.streambox.player.Reminder { *; }
+-keep class com.streambox.player.Viewed { *; }
 -keep class com.streambox.player.Arrangement { *; }

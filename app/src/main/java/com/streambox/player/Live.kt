@@ -64,6 +64,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -93,6 +94,9 @@ class LiveState {
     var row by mutableIntStateOf(0)
     var channel by mutableStateOf<Item?>(null)
     var full by mutableStateOf(false)
+
+    /** A channel to switch to from outside, such as from a reminder. */
+    var wanted by mutableStateOf<Item?>(null)
 
     /** Time highlighted in the guide, or 0 to follow the current time. */
     var cursor by mutableLongStateOf(0)
@@ -149,6 +153,14 @@ fun LiveScreen(model: AppModel, session: Session, tv: LivePlayer) {
             val start = live.channel ?: channels[live.row]
             live.channel = start
             tv.tune(start)
+        }
+
+        LaunchedEffect(live.wanted) {
+            val item = live.wanted ?: return@LaunchedEffect
+            live.wanted = null
+            channels?.indexOfFirst { it.key == item.key }?.let { if (it >= 0) live.row = it }
+            live.channel = item
+            tv.tune(item)
         }
 
         LaunchedEffect(tv.channel, channels) {
@@ -219,6 +231,7 @@ private fun Stage(
     var listRow by remember { mutableIntStateOf(0) }
     var groupRow by remember { mutableIntStateOf(-1) } // Position in the full-screen group list, or -1 when closed.
     var menu by remember { mutableStateOf<Item?>(null) }
+    var menuProgramme by remember { mutableStateOf<Programme?>(null) } // The one still to come that the menu was opened on.
     var options by remember { mutableStateOf(false) }
     var info by remember { mutableIntStateOf(0) } // Bumped to show the info bar again.
     var infoShown by remember { mutableStateOf(false) }
@@ -301,6 +314,10 @@ private fun Stage(
         }
     }
 
+    /** The programme highlighted in the guide, if it is still to come. */
+    fun upcoming() = if (live.full || live.cursor == 0L) null else selected?.let { session.onAt(it, time) }?.takeIf { it.start > now }
+    fun openMenu(item: Item?, p: Programme? = null) { menuProgramme = p; menu = item }
+
     fun marked() = if (picking) recents[recentAt] else channels.getOrNull(if (listOpen) listRow else row)
 
     fun onKey(key: Key): Boolean {
@@ -325,7 +342,7 @@ private fun Stage(
                 else if (live.full) { listRow = row; listOpen = true; infoShown = false } else moveTime(false)
             Key.DirectionRight -> if (listOpen) listOpen = false else if (live.full) { recentAt = if (infoShown) minOf(recentAt + 1, recents.lastIndex) else -1; info++ } else moveTime(true)
             Key.LastChannel -> jumpBack()
-            MenuKey -> menu = marked()
+            MenuKey -> openMenu(marked(), upcoming())
             else -> return false
         }
         return true
@@ -342,8 +359,9 @@ private fun Stage(
         picking -> jump(recents[recentAt])
         channels.isEmpty() -> retry()
         listOpen -> { play(listRow); listOpen = false; info++ }
+        live.full && tv.pause.paused -> { tv.carryOn(); info++ }
         live.full -> if (tv.failed) tv.channel?.let(tv::tune) ?: Unit else if (infoShown) infoShown = false else info++
-        else -> activate(row)
+        else -> upcoming()?.let { openMenu(selected, it) } ?: activate(row)
     }
 
     Row(Modifier.fillMaxSize()) {
@@ -355,11 +373,14 @@ private fun Stage(
                     val down = e.type == KeyEventType.KeyDown
                     if (e.key == Key.DirectionCenter || e.key == Key.Enter || e.key == Key.NumPadEnter) {
                         if (down && e.repeats == 0) { okHeld[0] = true; okHeld[1] = false }
-                        else if (down && okHeld[0] && !okHeld[1]) { okHeld[1] = true; if (groupRow < 0) menu = marked() }
+                        else if (down && okHeld[0] && !okHeld[1]) { okHeld[1] = true; if (groupRow < 0) openMenu(marked(), upcoming()) }
                         else if (!down && okHeld[0]) { okHeld[0] = false; if (!okHeld[1]) onOk() }
                         true
                     } else if (digit(e.key) != null) {
                         if (down && e.repeats == 0) digits = (digits + digit(e.key)).takeLast(5)
+                        true
+                    } else if (e.key in PauseKeys) {
+                        if (down && e.repeats == 0) { tv.onPauseKey(e.key); info++ }
                         true
                     } else down && onKey(e.key)
                 }
@@ -367,8 +388,9 @@ private fun Stage(
         ) {
             if (live.full) {
                 video(Modifier.fillMaxSize())
-                Box(Modifier.fillMaxSize().screenMouse { if (!infoShown && !listOpen) info++ }.pointerInput(tv) { detectTapGestures { if (listOpen) listOpen = false else if (tv.failed) tv.channel?.let(tv::tune) else if (infoShown) infoShown = false else info++ } })
-                if (infoShown && !listOpen) InfoBar(session, tv.channel, if (channels.getOrNull(row)?.key == tv.channel?.key) row + 1 else 0, tv.quality, now, Modifier.align(Alignment.BottomCenter), { RecentRow(session, recents, recentAt, now, ::jump) }) {
+                Box(Modifier.fillMaxSize().screenMouse { if (!infoShown && !listOpen) info++ }.pointerInput(tv) { detectTapGestures { if (listOpen) listOpen = false else if (tv.failed) tv.channel?.let(tv::tune) else if (tv.pause.paused) { tv.carryOn(); info++ } else if (infoShown) infoShown = false else info++ } })
+                if (infoShown && !listOpen) InfoBar(session, tv.channel, if (channels.getOrNull(row)?.key == tv.channel?.key) row + 1 else 0, tv.quality, now, Modifier.align(Alignment.BottomCenter), { RecentRow(session, recents, recentAt, now, ::jump) }, tv.pause.behind) {
+                    PauseButton(tv.pause, tv::hold, tv::carryOn, tv::goLive) { info++ }
                     TextButton("Channels", { listRow = row; listOpen = true })
                     TextButton("Previous", { zap(-1) })
                     TextButton("Next", { zap(1) })
@@ -388,14 +410,34 @@ private fun Stage(
                 if (channels.isEmpty()) empty()
                 else Guide(session, channels, row, tv.channel, from, time, now, focused,
                     onGroups = { groupsOpen = true },
-                    onTap = { if (IS_PC) { groupsOpen = false; toGuide++ }; activate(it) },
-                    onHold = { menu = channels[it] })
+                    onTap = { index, at ->
+                        if (IS_PC) { groupsOpen = false; toGuide++ }
+                        val p = at?.let { session.onAt(channels[index], it) }?.takeIf { it.start > now }
+                        if (p == null) activate(index) else { live.row = index; live.page = from; live.cursor = maxOf(p.start, from); openMenu(channels[index], p) }
+                    },
+                    onHold = { openMenu(channels[it]) })
             }
             if (digits.isNotEmpty()) Text(digits, Modifier.align(Alignment.TopEnd).padding(24.dp).background(Glass, RoundedCornerShape(8.dp)).padding(horizontal = 20.dp, vertical = 8.dp), color = Ink, fontSize = 32.sp, fontWeight = FontWeight.Bold)
         }
     }
-    menu?.let { ChannelMenu(model, session, tv, it, ::jump, { options = true }) { menu = null } }
+    menu?.let { ChannelMenu(model, session, tv, it, ::jump, { options = true }, menuProgramme) { menu = null } }
     if (options) StreamOptions(model, tv.player) { options = false }
+}
+
+/** What pauses live TV, on a remote or a keyboard. */
+internal val PauseKeys = setOf(Key.MediaPlayPause, Key.MediaPause, Key.MediaPlay, Key.Spacebar)
+
+private fun LivePlayer.onPauseKey(key: Key) = when {
+    key != Key.MediaPlay && !pause.paused -> hold()
+    key != Key.MediaPause && pause.paused -> carryOn()
+    else -> Unit
+}
+
+/** In the info bar, for touch or a mouse. */
+@Composable
+internal fun PauseButton(pause: LivePause, onPause: () -> Unit, onPlay: () -> Unit, onLive: () -> Unit, then: () -> Unit) {
+    TextButton(if (pause.paused) "Play" else "Pause", { if (pause.paused) onPlay() else onPause(); then() })
+    if (pause.recording != null) TextButton("Live", { onLive(); then() })
 }
 
 /** The channels watched last, apart from the one that is on. */
@@ -453,7 +495,7 @@ private fun ProgressLine(p: Programme, now: Long, modifier: Modifier) =
 @Composable
 private fun Guide(
     session: Session, channels: List<Item>, row: Int, playing: Item?, from: Long, time: Long, now: Long, focused: Boolean,
-    onGroups: () -> Unit, onTap: (Int) -> Unit, onHold: (Int) -> Unit,
+    onGroups: () -> Unit, onTap: (Int, Long?) -> Unit, onHold: (Int) -> Unit, // With the time that was tapped, if it was on a programme.
 ) {
     val list = rememberLazyListState(maxOf(0, row - 2))
     val rows = LocalRows.current
@@ -484,7 +526,10 @@ private fun Guide(
                         if (current) drawLine(line, Offset.Zero, Offset(size.width, 0f), 1.dp.toPx())
                         drawLine(line, Offset(0f, size.height), Offset(size.width, size.height), 1.dp.toPx())
                     }
-                    .rightClick { onHold(i) }.pointerInput(channel.key, playing?.key) { detectTapGestures(onLongPress = { onHold(i) }) { onTap(i) } },
+                    .rightClick { onHold(i) }.pointerInput(channel.key, playing?.key, from) {
+                        val left = ChannelWidth.toPx()
+                        detectTapGestures(onLongPress = { onHold(i) }) { at -> onTap(i, if (at.x < left) null else from + ((at.x - left) / (size.width - left) * SPAN).toLong()) }
+                    },
             ) {
                 Row(Modifier.width(ChannelWidth).fillMaxHeight().padding(start = 8.dp, end = 10.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
                     Text("${i + 1}", Modifier.width(26.dp), color = Muted, fontSize = 12.sp, maxLines = 1)
@@ -509,7 +554,9 @@ private fun Guide(
                                 .padding(horizontal = 10.dp),
                             Alignment.CenterStart,
                         ) {
-                            Text(cell.programme?.title ?: "No information", color = if (lit) OnFocus else if (cell.programme == null) Muted else Ink, fontSize = rows.text.sp, lineHeight = (rows.text + 3).sp, fontWeight = if (lit) FontWeight.Medium else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val bell = cell.programme != null && session.isReminded(channel, cell.programme)
+                            if (bell) Icon(painterResource(R.drawable.ic_bell), "Reminder set", Modifier.size(14.dp), tint = if (lit) OnFocus else Accent)
+                            Text(cell.programme?.title ?: "No information", Modifier.padding(start = if (bell) 19.dp else 0.dp), color = if (lit) OnFocus else if (cell.programme == null) Muted else Ink, fontSize = rows.text.sp, lineHeight = (rows.text + 3).sp, fontWeight = if (lit) FontWeight.Medium else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -532,11 +579,12 @@ private suspend fun LazyListState.reveal(row: Int) {
 }
 
 @Composable
-internal fun InfoBar(session: Session, channel: Item?, number: Int, quality: List<String>, now: Long, modifier: Modifier, above: @Composable () -> Unit = {}, buttons: @Composable () -> Unit) {
+internal fun InfoBar(session: Session, channel: Item?, number: Int, quality: List<String>, now: Long, modifier: Modifier, above: @Composable () -> Unit = {}, behind: Long = 0, buttons: @Composable () -> Unit) {
     if (channel == null) return
     LaunchedEffect(channel.key) { session.loadSchedule(channel) }
-    val p = session.onAt(channel, now)
-    val next = session.schedules[channel.key]?.firstOrNull { it.start > now }
+    val at = now - behind // What is being watched, after pausing, is from a while ago.
+    val p = session.onAt(channel, at)
+    val next = session.schedules[channel.key]?.firstOrNull { it.start > at }
     Column(modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Transparent, Glass, Glass))).padding(start = 32.dp, end = 32.dp, top = 40.dp, bottom = 16.dp), Arrangement.spacedBy(12.dp)) {
         above()
         Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
@@ -549,10 +597,11 @@ internal fun InfoBar(session: Session, channel: Item?, number: Int, quality: Lis
                 Text(p?.title ?: "No information", color = Ink, fontSize = 17.sp, lineHeight = 21.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (p != null) Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(clock(p.start), color = Ink, fontSize = 12.sp, lineHeight = 16.sp)
-                    ProgressLine(p, now, Modifier.weight(1f, false).widthIn(max = 420.dp))
+                    ProgressLine(p, at, Modifier.weight(1f, false).widthIn(max = 420.dp))
                     Text(clock(p.stop), color = Ink, fontSize = 12.sp, lineHeight = 16.sp)
-                    Text("${(p.stop - now + 59) / 60} min left", color = Muted, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1)
+                    Text("${(p.stop - at + 59) / 60} min left", color = Muted, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1)
                 }
+                if (behind > 0) Text("${length(behind * 1000)} behind live", color = Accent, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1)
                 if (next != null) Text("Next  ${clock(next.start)}  ${next.title}", color = Muted, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             // Buttons are for touch; a remote uses its arrow keys instead.
@@ -649,16 +698,23 @@ private fun ChannelOverlay(
 }
 
 @Composable
-private fun ChannelMenu(model: AppModel, session: Session, tv: LivePlayer, channel: Item, onJump: (Item) -> Unit, onOptions: () -> Unit, onClose: () -> Unit) {
+private fun ChannelMenu(model: AppModel, session: Session, tv: LivePlayer, channel: Item, onJump: (Item) -> Unit, onOptions: () -> Unit, programme: Programme? = null, onClose: () -> Unit) {
     val previous = session.previous(tv.channel)
+    val context = LocalContext.current
     CompactMenu(model.settings.rowSize) { AlertDialog(
         onDismissRequest = onClose, modifier = if (wide) Modifier.width(320.dp) else Modifier, containerColor = Panel, shape = RoundedCornerShape(12.dp), confirmButton = {},
         title = { Text(channel.name, fontSize = if (wide) 16.sp else 24.sp, lineHeight = if (wide) 20.sp else 30.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) },
         text = {
             Column(Modifier.freshPress(), Arrangement.spacedBy(if (wide) 3.dp else 6.dp)) {
-                if (previous != null) TextButton("Back to ${previous.name}", { onClose(); onJump(previous) }, Modifier.fillMaxWidth().startFocus())
+                if (programme != null) {
+                    Text("${clock(programme.start)}  ${programme.title}", color = Muted, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    TextButton(if (session.isReminded(channel, programme)) "Remove reminder" else "Remind me", { session.toggleReminder(channel, programme); onClose(); askToNotify(context) }, Modifier.fillMaxWidth().startFocus())
+                    TextButton("Watch this channel now", { onClose(); session.live.cursor = 0; onJump(channel) }, Modifier.fillMaxWidth())
+                }
+                if (tv.channel?.key == channel.key && !tv.failed) PauseChoices(tv.pause, { onClose(); tv.hold() }, { onClose(); tv.carryOn() }, { onClose(); tv.goLive() })
+                if (previous != null) TextButton("Back to ${previous.name}", { onClose(); onJump(previous) }, Modifier.fillMaxWidth().startFocus(programme == null))
                 if (tv.channel?.key == channel.key) TextButton("Audio, subtitles and picture", { onClose(); onOptions() }, Modifier.fillMaxWidth())
-                TextButton(if (session.isFavourite(channel)) "Remove from favourites" else "Add to favourites", { session.toggleFavourite(channel); onClose() }, Modifier.fillMaxWidth().startFocus(previous == null))
+                TextButton(if (session.isFavourite(channel)) "Remove from favourites" else "Add to favourites", { session.toggleFavourite(channel); onClose() }, Modifier.fillMaxWidth().startFocus(previous == null && programme == null))
                 TextButton("Full schedule and catch-up", { onClose(); session.live.full = false; model.open(Screen.Guide(channel)) }, Modifier.fillMaxWidth())
                 TextButton("Close", onClose, Modifier.fillMaxWidth())
             }
