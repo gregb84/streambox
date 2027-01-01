@@ -27,6 +27,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -89,13 +90,16 @@ class ScreensTest {
 
     private fun session(count: Int = 2) = Session(profile, listOf(source(one, "s1", "Alpha", "ann"), source(two, "s2", "Beta", "bob")).take(count), emptyMap(), app.store)
 
+    private val realKey = IntroDb.tmdbKey
+
     @Before fun setUp() {
+        IntroDb.tmdbKey = "" // Nothing made up here is looked up for real.
         ownServers = false // Whichever version is being built.
         app = rule.activity.application as StreamBoxApp
         model = AppModel(app)
     }
 
-    @After fun tearDown() { one.shutdown(); two.shutdown() }
+    @After fun tearDown() { IntroDb.tmdbKey = realKey; one.shutdown(); two.shutdown() }
 
     /** The simulator starts in touch mode, where buttons can't take focus. A TV doesn't. */
     private val remote = object : InputModeManager {
@@ -714,19 +718,144 @@ class ScreensTest {
         s.section = Section.DISCOVER
         show { HomeScreen(model, s) }
         waitFor("Film 1")
+        rule.onAllNodes(hasText("See all", substring = true) and hasClickAction())[0].performClick()
+        waitFor("All genres")
         picture("discover")
         val pages = s.pages(Catalog("x", "movie", "top", "Popular", null, true))
         rule.onNode(hasText("Film 1") and hasClickAction()).requestFocus()
-        repeat(14) { press(KeyEvent.KEYCODE_DPAD_DOWN) }
+        repeat(20) { press(KeyEvent.KEYCODE_DPAD_DOWN) } // Fewer posters fit beside the details.
         rule.waitUntil(10_000) { pages.titles.size == 120 }
         press(KeyEvent.KEYCODE_DPAD_CENTER)
         rule.waitUntil(10_000) { model.stack.last() is Screen.About }
+    }
+
+    @Test fun discoverRowsLikeStremio() {
+        val s = withAddon()
+        val plain = two.dispatcher
+        fun list(id: String, type: String) = """{"type":"$type","id":"$id","name":"${id.replaceFirstChar { it.uppercase() }}"}"""
+        two.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = when {
+                request.path == "/manifest.json" -> MockResponse().setBody("""{"name":"Lists","types":["movie","series"],"resources":["catalog","meta"],"catalogs":[${listOf(list("popular", "movie"), list("popular", "series"), list("empty", "movie"), list("featured", "movie"), list("featured", "series"), list("new", "movie")).joinToString(",")}]}""")
+                "/empty" in request.path!! -> MockResponse().setBody("""{"metas":[]}""")
+                request.path!!.startsWith("/catalog/") -> request.path!!.split("/")[3].removeSuffix(".json").let { id -> MockResponse().setBody((1..40).joinToString(",", """{"metas":[""", "]}") { """{"id":"tt$it","name":"$id $it"}""" }) }
+                else -> plain.dispatch(request)
+            }
+        }
+        s.section = Section.DISCOVER
+        show {
+            val screen = model.stack.last()
+            androidx.compose.runtime.key(screen) { if (screen is Screen.About) Box(Modifier) else HomeScreen(model, s) }
+        }
+        waitFor("popular 1")
+        waitFor("Popular - Series")
+        rule.waitUntil(5_000) { rule.onAllNodesWithText("Empty", substring = true).fetchSemanticsNodes().isEmpty() }
+        rule.onAllNodes(hasText("popular 1") and hasClickAction())[0].requestFocus()
+        picture("discover-rows")
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        onRemote().assert(hasText("popular 2"))
+        val seen = (1..4).map { press(KeyEvent.KEYCODE_DPAD_DOWN); rule.waitForIdle(); onRemote().fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Text].first().text }
+        assertEquals(listOf("popular", "featured", "featured", "new"), seen.map { it.substringBefore(' ') }) // One row each time, including ones that weren't on the screen.
+        rule.onNodeWithText("New - Movies").assertIsDisplayed() // With its heading.
+        picture("discover-rows-end")
+        repeat(4) { press(KeyEvent.KEYCODE_DPAD_UP) }
+        rule.onNodeWithText("Popular - Movies").assertIsDisplayed()
+        onRemote().assert(hasText("popular 2"))
+        for (n in 3..30) { press(KeyEvent.KEYCODE_DPAD_RIGHT); onRemote().assert(hasText("popular $n")) }
+        press(KeyEvent.KEYCODE_DPAD_RIGHT) // Past the last one is the rest of them.
+        onRemote().assert(hasText("See all", substring = true))
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        waitFor("All lists")
+        waitFor("popular 7")
+        rule.runOnUiThread { rule.activity.onBackPressedDispatcher.onBackPressed() }
+        waitFor("Popular - Movies")
+        rule.waitForIdle()
+        onRemote().assert(hasText("See all", substring = true))
+        rule.onAllNodes(hasText("popular 3") and hasClickAction())[0].performClick()
+        assertEquals("tt3", (model.stack.last() as Screen.About).title.id)
+        rule.waitUntil(5_000) { rule.onAllNodesWithText("popular 3").fetchSemanticsNodes().isEmpty() } // Its page is open.
+        rule.runOnUiThread { model.back() }
+        waitFor("popular 3")
+        rule.waitForIdle()
+        onRemote().assert(hasText("popular 3")) // The one it was opened from, though other rows have it too.
+    }
+
+    @Test fun discoverRecommendsAfterWatching() {
+        val s = withAddon()
+        val heist = Item(Kind.MOVIE, "9", "EN - Heist (2001) [4K]", source = "s1:ann")
+        s.saveProgress(heist.copy(id = "8", name = "Only a look"), 60_000, 6_000_000)
+        assertEquals(emptyList<Viewed>(), s.history)
+        s.saveProgress(heist, 5_900_000, 6_000_000) // Finished, so nothing else remembers its name.
+        s.saveWatching(film1, null, direct, 1_500_000, 6_000_000)
+        assertEquals(listOf("Film 1", heist.name), withAddon().history.map { it.name }) // Still there after a restart.
+        val plain = two.dispatcher
+        fun film(id: Int, name: String) = """{"id":$id,"title":"$name","poster_path":"/$id.jpg","release_date":"2001-02-03","overview":"Plot $id","vote_average":7.46}"""
+        two.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = when (request.requestUrl!!.encodedPath) {
+                "/3/find/tt1" -> MockResponse().setBody("""{"movie_results":[${film(100, "Film 1")}],"tv_results":[]}""")
+                "/3/search/movie" -> MockResponse().setBody("""{"results":[${film(200, "Other Thing")},${film(201, "Heist")}]}""")
+                "/3/movie/100/recommendations" -> MockResponse().setBody("""{"results":[${film(300, "Like One")},${film(201, "Heist")},${film(301, "Like Both")},{"id":302,"title":"No picture"}]}""")
+                "/3/movie/201/recommendations" -> MockResponse().setBody("""{"results":[${film(301, "Like Both")},${film(303, "Like Heist")}]}""")
+                "/3/movie/303/external_ids" -> MockResponse().setBody("""{"imdb_id":"tt5"}""")
+                else -> plain.dispatch(request)
+            }
+        }
+        val url = IntroDb.tmdbUrl
+        IntroDb.tmdbUrl = two.url("/").toString(); IntroDb.tmdbKey = "k"
+        try {
+            s.section = Section.DISCOVER
+            show {
+                val holder = androidx.compose.runtime.saveable.rememberSaveableStateHolder() // Keeps the place, as the app itself does.
+                val screen = model.stack.last()
+                holder.SaveableStateProvider("${model.stack.size}") { if (screen is Screen.About) TitleScreen(model, s, screen.title) else HomeScreen(model, s) }
+            }
+            waitFor("Because you watched Film 1")
+            assertEquals(listOf(listOf("Like One", "Like Both"), listOf("Like Heist")), s.because.map { b -> b.titles.map { it.name } }) // Nothing watched, and nothing twice.
+            assertEquals("2001  ·  7.5 / 10", s.because[0].titles[0].facts)
+            picture("discover-because")
+            rule.onNode(hasText("Like One") and hasClickAction()).requestFocus()
+            press(KeyEvent.KEYCODE_DPAD_DOWN)
+            onRemote().assert(hasText("Like Heist"))
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            rule.waitUntil(5_000) { model.stack.last() is Screen.About }
+            assertEquals("tt5", (model.stack.last() as Screen.About).title.id) // As add-ons know it.
+            waitFor("Plot 303")
+            rule.runOnUiThread { model.back() }
+            waitFor("Like Heist")
+            rule.waitForIdle()
+            onRemote().assert(hasText("Like Heist"))
+            s.markWatched(film1, null, false)
+            assertEquals(1, s.history.size)
+            rule.runOnUiThread { model.change(model.settings.copy(recommend = false)) }
+            rule.waitUntil(5_000) { s.because.isEmpty() }
+        } finally { IntroDb.tmdbUrl = url }
+    }
+
+    @Test fun discoverShowsWhatTheRemoteIsOn() {
+        val s = withAddon()
+        s.section = Section.DISCOVER
+        show { HomeScreen(model, s) }
+        waitFor("Film 1")
+        rule.onAllNodes(hasText("See all", substring = true) and hasClickAction())[0].performClick()
+        waitFor("About film 1") // The first one, until the remote gets there.
+        rule.onNode(hasText("Film 2") and hasClickAction()).requestFocus()
+        waitFor("About film 2")
+        picture("discover-beside")
+        press(KeyEvent.KEYCODE_DPAD_UP)
+        onRemote().assert(hasText("▾", substring = true)) // Up from the posters goes to the filters.
+        rule.onNodeWithText("Movies  ▾").performClick()
+        waitFor("Series")
+        picture("discover-types")
+        rule.onAllNodes(hasText("Series") and hasClickAction()).onLast().performClick()
+        rule.onNodeWithText("Series  ▾").assertIsDisplayed()
+        rule.onNodeWithText("Popular  ▾").assertIsDisplayed()
     }
 
     @Test fun discoverFiltersByGenre() {
         val s = withAddon()
         s.section = Section.DISCOVER
         show { HomeScreen(model, s) }
+        waitFor("Film 1")
+        rule.onAllNodes(hasText("See all", substring = true) and hasClickAction())[0].performClick()
         waitFor("Film 9")
         rule.onNodeWithText("All genres  ▾").performClick()
         rule.onNode(hasText("Drama") and hasClickAction()).performClick()
@@ -825,8 +954,13 @@ class ScreensTest {
         waitFor("Resume at 1:00")
         assertEquals("tt9:1:2", (model.stack.last() as Screen.Episode).video.id)
         rule.runOnUiThread { model.back() }
-        waitFor("Film 1")
-        rule.onNode(hasText("Film 1") and hasClickAction()).performClick()
+        waitFor("Film 2")
+        onRemote().assert(hasText("Great Show")) // Back on the poster it was opened from.
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        onRemote().assert(hasText("Film 1")) // Straight down to the next row, and back.
+        press(KeyEvent.KEYCODE_DPAD_UP)
+        onRemote().assert(hasText("Great Show"))
+        rule.onAllNodes(hasText("Film 1") and hasClickAction())[0].performClick() // Continue watching comes before the lists, which have it too.
         waitFor("Resume at 25:00")
         waitFor("EN - Film 1")
         waitFor("Direct 1080p")

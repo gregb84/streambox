@@ -18,8 +18,8 @@ android {
         applicationId = "com.streambox.player"
         minSdk = 23
         targetSdk = 36
-        versionCode = 35
-        versionName = "1.34"
+        versionCode = 38
+        versionName = "1.37"
         // The version without a panel is an app of its own, so both can be on one device. Never change its id: updates need the same one.
         val ownServers = project.findProperty("OWN_SERVERS") == "true"
         if (ownServers) applicationIdSuffix = ".own"

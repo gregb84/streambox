@@ -294,6 +294,7 @@ class Session(profile: Profile, val allSources: List<Source>, /** Logins that fa
     /** Keeps the place in an add-on link. Near the end counts as finished, and a series moves on to its next episode. */
     fun saveWatching(title: Title, video: Video?, link: Link, position: Long, duration: Long) {
         if (duration <= 0 || position < 10_000) return
+        if (counts(position, duration)) remember(viewed(title))
         if (position <= duration * 95 / 100) return setWatching(title, Watching(title, null, video, link, position, duration, video?.number))
         setSeen(listOf(if (video == null) title.key else videoKey(title, video)), true)
         settle(title)
@@ -396,6 +397,33 @@ class Session(profile: Profile, val allSources: List<Source>, /** Logins that fa
         store.setProgress(profile.id, allProgress)
     }
 
+    // ---- Because you watched
+
+    /** Latest first. Starts from what was part-watched before version 1.37, which didn't keep this. */
+    var history by mutableStateOf(store.history(profile.id) ?: (
+        allWatching.filter { it.own == null && (it.position == 0L || counts(it.position, it.duration)) }.map { viewed(it.title) } +
+            allProgress.filter { it.position == 0L || counts(it.position, it.duration) }.mapNotNull { viewed(it.item, it.series) }
+        ).distinctBy { it.key }.take(HISTORY)); private set
+
+    /** The rows made from it, kept so that coming back to Discover finds them there. */
+    var because by mutableStateOf<List<Because>>(emptyList())
+
+    private fun viewed(title: Title) = Viewed(title.key, title.kind, title.name, title.id, title.year)
+    private fun viewed(item: Item, series: Item?): Viewed? {
+        titleOf(series ?: item)?.let { return viewed(it) }
+        val own = series ?: item.takeIf { it.kind == Kind.MOVIE } ?: return null
+        return Viewed(own.key, own.kind, own.name)
+    }
+
+    /** More than a look: five minutes, or half of something short. */
+    private fun counts(position: Long, duration: Long) = position >= minOf(300_000, duration / 2)
+
+    private fun remember(v: Viewed?, on: Boolean = true) {
+        if (v == null || (on && history.firstOrNull() == v) || (!on && history.none { it.key == v.key })) return
+        history = ((if (on) listOf(v) else emptyList()) + history.filter { it.key != v.key }).take(HISTORY)
+        store.setHistory(profile.id, history)
+    }
+
     // ---- Watched
 
     private var seen by mutableStateOf<Set<String>>(LinkedHashSet(store.watched(profile.id)))
@@ -435,6 +463,7 @@ class Session(profile: Profile, val allSources: List<Source>, /** Logins that fa
     /** Marks a film, or episodes out of [all] of a series. Continue watching moves on past what is marked. */
     fun markWatched(items: List<Item>, on: Boolean, series: Item? = null, all: List<Item> = emptyList()) {
         if (items.isEmpty()) return
+        remember(viewed(items.first(), series), on)
         setSeen(items.map { it.key } + items.mapNotNull { twin(it, series) }, on)
         if (series != null) settle(series, all)
         titleOf(series ?: items.first())?.let { settle(it) }
@@ -449,6 +478,7 @@ class Session(profile: Profile, val allSources: List<Source>, /** Logins that fa
 
     /** The same for a film from an add-on, or for episodes of a series from one. */
     fun markWatched(title: Title, episodes: List<Video>?, on: Boolean) {
+        remember(viewed(title), on)
         setSeen(episodes?.map { videoKey(title, it) } ?: listOf(title.key), on)
         if (episodes != null) settle(title)
         val now = allWatching.firstOrNull { it.title.key == title.key && it.own == null }
@@ -470,6 +500,7 @@ class Session(profile: Profile, val allSources: List<Source>, /** Logins that fa
     /** Near the end counts as finished, and the series moves on to [next]. [all] is the whole series, if known. */
     fun saveProgress(item: Item, position: Long, duration: Long, series: Item? = null, next: Item? = null, all: List<Item> = emptyList()) {
         if (duration <= 0 || position < 10_000) return
+        if (counts(position, duration)) remember(viewed(item, series))
         if (position > duration * 95 / 100) {
             setSeen(listOfNotNull(item.key, twin(item, series)), true)
             if (series != null && all.size > 1) settle(series, all) // A single one may be all that could be loaded.
@@ -487,6 +518,8 @@ class Session(profile: Profile, val allSources: List<Source>, /** Logins that fa
         if (progress.any { it.key == own.key }) setWatching(title, Watching(title, own))
     }
 }
+
+private const val HISTORY = 30
 
 private fun clean(text: String) = text.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
 internal fun searchLine(i: Item) = listOf(i.name, i.id, i.icon, i.ext, if (i.archive) "1" else "", i.category.orEmpty()).joinToString("\t", transform = ::clean)
@@ -525,6 +558,7 @@ class AppModel(private val app: StreamBoxApp) : ViewModel() {
     fun open(screen: Screen) { error = null; stack.add(screen) }
 
     private val introDb = IntroDb(quickHttp)
+    val recommendations = Recommendations(quickHttp)
 
     /** What can be passed over in the episode [item]. Nothing is looked up when the setting is off. */
     suspend fun skips(play: Screen.Play, item: Item): List<Skip> {

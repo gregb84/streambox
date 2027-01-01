@@ -2,6 +2,10 @@ package com.streambox.player
 
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +30,8 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -35,6 +41,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
@@ -45,6 +52,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
@@ -56,9 +64,12 @@ import kotlinx.coroutines.launch
 import java.io.IOException
 
 private const val FIND = "FIND"
-private const val WATCHING = "WATCHING"
+private const val ROWS = "ROWS"
+private const val WATCHING = "WATCHING:" // In front of a title's key, so that it isn't mistaken for the same title in a list.
+private const val BECAUSE = "BECAUSE:"
+private const val ROW_TITLES = 30 // The rest is under See all.
 
-/** Lists from Stremio add-ons. */
+/** Lists from Stremio add-ons, like Stremio itself: a row for each, and See all opens one as a page with filters. */
 @Composable
 fun Discover(model: AppModel, session: Session) {
     if (session.addons.isEmpty()) return Note("Add a Stremio add-on to see its films and series here.") { TextButton("Add an add-on", { model.open(Screen.Addons) }) }
@@ -66,63 +77,184 @@ fun Discover(model: AppModel, session: Session) {
         val catalogs = manifests.values.flatMap { it.catalogs }
         val canSearch = manifests.values.any { it.searches.isNotEmpty() }
         if (catalogs.isEmpty() && !canSearch) return@Loaded Note("Your add-ons have no film or series lists.")
-        val watching = session.watching
-        var chosen by rememberSaveable { mutableStateOf(if (watching.isNotEmpty()) WATCHING else catalogs.firstOrNull()?.key ?: FIND) }
+        var chosen by rememberSaveable { mutableStateOf(ROWS) }
         var typing by remember { mutableStateOf(false) } // Search was just selected, so the box takes the remote.
-        val current = catalogs.firstOrNull { it.key == chosen } ?: catalogs.firstOrNull()
-        val showing = when {
-            chosen == WATCHING && watching.isNotEmpty() -> WATCHING
-            chosen == FIND && canSearch -> FIND
-            else -> current?.key ?: FIND
-        }
-        val lines = listOfNotNull(
-            if (watching.isEmpty()) null else GroupLine.Group(Category(WATCHING, "Continue watching")),
-            if (canSearch) GroupLine.Group(Category(FIND, "Search add-ons")) else null,
-        ) + manifests.flatMap { (client, m) ->
-            val id = "addon:${client.addon.id}"
-            val open = !session.isFolded(id)
-            if (m.catalogs.isEmpty()) emptyList()
-            else listOf(GroupLine.Server(id, client.addon.name, open, m.catalogs.size)) +
-                if (open) m.catalogs.map { GroupLine.Group(Category(it.key, "${it.name} · ${if (it.type == "movie") "Movies" else "Series"}")) } else emptyList()
-        }
-        val line: @Composable (GroupLine, Modifier) -> Unit = { l, m ->
-            when (l) {
-                is GroupLine.Server -> ServerHeading(l, m) { session.fold(l.id) }
-                is GroupLine.Group -> CategoryRow(l.category.name, { session.lastKey = null; chosen = l.category.id; typing = chosen == FIND }, m, l.category.id == showing)
+        var from by rememberSaveable { mutableStateOf<String?>(null) } // What Back returns the remote to.
+        val rows = rememberLazyListState()
+        val beside = remember { mutableStateOf<Title?>(null) }
+        fun choose(key: String) { session.lastKey = null; beside.value = null; chosen = key; typing = key == FIND }
+        fun toRows() { choose(ROWS); session.lastKey = from }
+
+        val current = catalogs.firstOrNull { it.key == chosen }
+        val finding = chosen == FIND && canSearch
+        if (!finding && current == null) return@Loaded Rows(model, session, catalogs, manifests.keys.associate { it.addon.id to it.addon.name }, rows, canSearch) { from = ALL + it; choose(it) }
+
+        BackHandler { toRows() }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f)) {
+                LazyRow(Modifier.padding(top = 8.dp), contentPadding = PaddingValues(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item("back") { TextButton("‹  All lists", { toRows() }, Modifier.startFocus(current != null && session.lastKey == null)) }
+                    if (current != null) {
+                        val types = catalogs.map { it.type }.distinct()
+                        if (types.size > 1) item("type") {
+                            DropDown(types.map { Option(it, if (it == "movie") "Movies" else "Series") }, current.type) { type ->
+                                // The same list of the other kind, if there is one.
+                                val others = catalogs.filter { it.type == type }
+                                choose((others.firstOrNull { it.addon == current.addon && it.id == current.id } ?: others.firstOrNull { it.addon == current.addon && it.name == current.name } ?: others.first()).key)
+                            }
+                        }
+                        item("list") {
+                            val names = manifests.keys.associate { it.addon.id to it.addon.name }
+                            DropDown(catalogs.filter { it.type == current.type }.map { Option(it.key, it.name, names[it.addon].orEmpty()) }, current.key) { choose(it) }
+                        }
+                        if (current.genres.isNotEmpty()) item("genre") {
+                            // Some lists can't be shown without a genre, so those have no "All genres".
+                            val options = (if (current.genre == null) listOf(Option<String?>(null, "All genres")) else emptyList()) + current.genres.map { Option<String?>(it, it) }
+                            DropDown(options, session.genres[current.key] ?: current.genre) { session.lastKey = null; beside.value = null; session.genres[current.key] = it }
+                        }
+                    }
+                }
+                if (current == null) FindTitles(model, session, typing, beside) else CatalogGrid(model, session, current, beside)
             }
-        }
-        val grid: @Composable () -> Unit = {
-            when {
-                showing == WATCHING -> PosterGrid(model, session, watching, { Tile(it.title.key, it.title.poster, it.title.name, it.note, it.done) }) { carryOn(model, session, it) }
-                showing == FIND || current == null -> FindTitles(model, session, typing)
-                else -> CatalogGrid(model, session, current)
-            }
-        }
-        if (wide) Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            LazyColumn(Modifier.width(210.dp).fillMaxHeight(), contentPadding = PaddingValues(bottom = 16.dp)) { items(lines, key = { it.key }) { line(it, Modifier.fillMaxWidth()) } }
-            Box(Modifier.weight(1f)) { grid() }
-        } else Column {
-            LazyRow(Modifier.padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) { items(lines, key = { it.key }) { line(it, Modifier) } }
-            Box(Modifier.weight(1f)) { grid() }
+            if (wide) Beside(session, beside)
         }
     }
 }
 
-@Composable
-private fun CatalogGrid(model: AppModel, session: Session, catalog: Catalog) = Column {
-    val genre = session.genres[catalog.key] ?: catalog.genre
-    if (catalog.genres.isNotEmpty()) Box(Modifier.padding(start = 8.dp, top = 8.dp)) {
-        // Some lists can't be shown without a genre, so those have no "All genres".
-        val options = (if (catalog.genre == null) listOf(Option<String?>(null, "All genres")) else emptyList()) + catalog.genres.map { Option<String?>(it, it) }
-        DropDown(options, genre) { session.lastKey = null; session.genres[catalog.key] = it }
+private const val ALL = "ALL:" // In front of a list's key, for its See all button.
+
+/** Keeps a row's heading in view above the poster the remote is on, and the title below it. */
+@OptIn(ExperimentalFoundationApi::class)
+private class RowView(private val above: Float, private val below: Float) : BringIntoViewSpec {
+    override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float) = when {
+        offset < above -> offset - above
+        offset + size > containerSize - below -> minOf(offset + size - containerSize + below, offset - above)
+        else -> 0f
     }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun Rows(model: AppModel, session: Session, catalogs: List<Catalog>, names: Map<String, String>, state: LazyListState, canSearch: Boolean, onAll: (String) -> Unit) {
+    val watching = session.watching
+    val shown = catalogs.filterNot { c -> session.pages(c).run { ended && titles.isEmpty() } }
+    // Loaded a little before they scroll into view, because the remote can't go to a row that has nothing in it yet.
+    val above = (if (canSearch) 1 else 0) + (if (watching.isEmpty()) 0 else 1) + session.because.size // Rows before the first list.
+    LaunchedEffect(shown, above) {
+        snapshotFlow { state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }.collect { last ->
+            shown.take(maxOf(last - above, 0) + 3).map { session.pages(it) }.filter { it.titles.isEmpty() && !it.ended && !it.failed }.forEach { launch { it.more() } }
+        }
+    }
+    val scope = rememberCoroutineScope()
+    val recommend = model.settings.recommend
+    LaunchedEffect(session.history, recommend) { session.because = if (recommend) model.recommendations.because(session.history) else emptyList() }
+    var opening by remember { mutableStateOf(false) }
+    val usual = LocalBringIntoViewSpec.current
+    val density = LocalDensity.current
+    val view = remember(density) { with(density) { RowView(50.dp.toPx(), 40.dp.toPx()) } }
+    CompositionLocalProvider(LocalBringIntoViewSpec provides view) {
+        LazyColumn(Modifier.fillMaxSize(), state, contentPadding = PaddingValues(bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            if (canSearch) item("search") { CompositionLocalProvider(LocalBringIntoViewSpec provides usual) { TextButton("Search add-ons", { onAll(FIND) }, Modifier.padding(start = 8.dp, top = 8.dp).startFocus(session.lastKey == ALL + FIND)) } }
+            if (watching.isNotEmpty()) item("watching") {
+                TitleRow("Continue watching", null, false) {
+                    items(watching, key = { it.title.key }) { w ->
+                        PosterCard(model.settings.posterSize, Tile(w.title.key, w.title.poster, w.title.name, w.note ?: " ", w.done), Modifier.startFocus(session.lastKey == WATCHING + w.title.key), Modifier.width(model.settings.posterSize.width.dp), true) { carryOn(model, session, w) }
+                    }
+                }
+            }
+            items(session.because, key = { "$BECAUSE${it.key}" }) { b ->
+                TitleRow("Because you watched ${b.name}", null, false) {
+                    items(b.titles, key = { it.key }) { t ->
+                        val place = "$BECAUSE${b.key}/${t.key}"
+                        PosterCard(model.settings.posterSize, Tile(t.key, t.poster, t.name), Modifier.startFocus(session.lastKey == place), Modifier.width(model.settings.posterSize.width.dp), true) {
+                            if (!opening) {
+                                opening = true
+                                scope.launch { val title = model.recommendations.forAddons(t); opening = false; session.lastKey = place; model.open(Screen.About(title)) }
+                            }
+                        }
+                    }
+                }
+            }
+            items(shown, key = { it.key }) { c ->
+                val pages = session.pages(c)
+                val kind = if (c.type == "movie") "Movies" else "Series"
+                // Says whose it is only when two add-ons have a list with the same name.
+                val whose = if (catalogs.any { it.addon != c.addon && it.type == c.type && it.name == c.name }) "  ·  " + names[c.addon].orEmpty() else ""
+                TitleRow("${c.name} - $kind$whose", { onAll(c.key) }, session.lastKey == ALL + c.key) {
+                    val width = Modifier.width(model.settings.posterSize.width.dp)
+                    when {
+                        pages.titles.isNotEmpty() -> items(pages.titles.take(ROW_TITLES), key = { it.key }) { t ->
+                            val place = "$ROWS:${c.key}/${t.key}" // The same title is often in several rows.
+                            PosterCard(model.settings.posterSize, Tile(t.key, t.poster, t.name, seen = session.isWatched(t.key)), Modifier.startFocus(session.lastKey == place), width, true) { session.lastKey = place; model.open(Screen.About(t)) }
+                        }
+                        pages.failed -> item {
+                            val scope = rememberCoroutineScope()
+                            TextButton("This add-on isn't answering. Try again", { pages.failed = false; scope.launch { pages.more() } })
+                        }
+                        else -> items(12) { Poster("", "", width) } // Keeps the place of what is coming.
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** A heading with See all at the far end, and posters that scroll sideways. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TitleRow(name: String, onAll: (() -> Unit)?, here: Boolean, posters: LazyListScope.() -> Unit) = Column {
+    Row(Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(start = 8.dp), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+        Text(name, Modifier.weight(1f), color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (onAll != null) CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
+            Press(onAll, Modifier.startFocus(here), plain = true) { Text("See all  ›", Modifier.padding(horizontal = 12.dp, vertical = 7.dp), color = soft, fontSize = 13.sp, lineHeight = 17.sp) }
+        }
+    }
+    CompositionLocalProvider(LocalBringIntoViewSpec provides sideways) {
+        LazyRow(contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), content = posters)
+    }
+}
+
+/** Moves a row only as far as it has to, with room for the next poster to show. */
+@OptIn(ExperimentalFoundationApi::class)
+private val sideways = object : BringIntoViewSpec {
+    override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float) = when {
+        offset < size / 2 -> offset - size / 2
+        offset + size * 1.5f > containerSize -> offset + size * 1.5f - containerSize
+        else -> 0f
+    }
+}
+
+/** What the remote is on. The remote never goes here: opening the title shows everything there is. */
+@Composable
+private fun Beside(session: Session, beside: State<Title?>) = Box(Modifier.width(232.dp).fillMaxHeight().padding(top = 12.dp, end = 20.dp, bottom = 16.dp)) {
+    val title = beside.value ?: return@Box
+    // Lists often leave out the description. Asked for once the remote has rested on something.
+    val about by produceState(title, title) {
+        value = title
+        if (title.plot.isBlank()) { delay(500); value = session.about(title).title }
+    }
+    val t = if (about.key == title.key) about else title
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Poster(title.poster.ifEmpty { t.poster }, t.name, Modifier.width(140.dp))
+        Text(t.name, color = Ink, fontSize = 19.sp, lineHeight = 23.sp, fontWeight = FontWeight.Bold, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        if (t.facts.isNotEmpty()) Text(t.facts, color = Muted, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        if (session.isWatched(title.key)) Text("✓ Watched", color = Accent, fontSize = 12.sp, lineHeight = 16.sp)
+        if (t.plot.isNotBlank()) Text(t.plot, Modifier.weight(1f, false), color = Muted, fontSize = 13.sp, lineHeight = 18.sp, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun CatalogGrid(model: AppModel, session: Session, catalog: Catalog, beside: MutableState<Title?>) {
+    val genre = session.genres[catalog.key] ?: catalog.genre
     val pages = session.pages(catalog.copy(genre = genre))
     // A new list starts at its top.
     key(pages) {
         val scope = rememberCoroutineScope()
         LaunchedEffect(Unit) { if (pages.titles.isEmpty()) pages.more() }
+        val top = pages.titles.firstOrNull()
+        LaunchedEffect(top) { if (beside.value == null) beside.value = top }
         when {
-            pages.titles.isNotEmpty() -> PosterGrid(model, session, pages.titles, { Tile(it.key, it.poster, it.name, seen = session.isWatched(it.key)) }, onEnd = { scope.launch { pages.more() } }) { openTitle(model, session, it) }
+            top != null -> PosterGrid(model, session, pages.titles, { Tile(it.key, it.poster, it.name, seen = session.isWatched(it.key)) }, onEnd = { scope.launch { pages.more() } }, onFocus = { beside.value = it }) { openTitle(model, session, it) }
             pages.failed -> Note("This add-on isn't answering.") { TextButton("Try again", { pages.failed = false; scope.launch { pages.more() } }) }
             pages.ended -> Note(if (genre == null) "This list is empty." else "Nothing in this genre.")
             else -> Box(Modifier.fillMaxWidth().padding(32.dp), Alignment.Center) { CircularProgressIndicator() }
@@ -132,7 +264,7 @@ private fun CatalogGrid(model: AppModel, session: Session, catalog: Catalog) = C
 
 /** Opens the page to carry on from: the film, the episode, or the series on the user's own server. */
 private fun carryOn(model: AppModel, session: Session, w: Watching) {
-    session.lastKey = w.title.key
+    session.lastKey = WATCHING + w.title.key
     model.open(
         when {
             w.own != null && w.title.kind == Kind.SERIES -> Screen.Info(w.own)
@@ -169,7 +301,7 @@ private fun openTitle(model: AppModel, session: Session, title: Title) {
 
 /** Films and series from every add-on that can search. */
 @Composable
-private fun FindTitles(model: AppModel, session: Session, typing: Boolean) = Column {
+private fun FindTitles(model: AppModel, session: Session, typing: Boolean, beside: MutableState<Title?>) = Column {
     var query by rememberSaveable { mutableStateOf("") }
     var attempt by remember { mutableIntStateOf(0) }
     val focus = LocalFocusManager.current
@@ -178,7 +310,7 @@ private fun FindTitles(model: AppModel, session: Session, typing: Boolean) = Col
     // To the best match, not whichever poster is below the middle of the box.
     fun toResults() { try { first.requestFocus() } catch (_: IllegalStateException) { focus.moveFocus(FocusDirection.Down) } }
     Field(
-        "Search add-ons for movies and series", query, { session.lastKey = null; query = it },
+        "Search add-ons for movies and series", query, { session.lastKey = null; beside.value = null; query = it },
         Modifier.padding(start = 8.dp, top = 8.dp, end = 16.dp).startFocus(typing).onPreviewKeyEvent { e ->
             (e.key == Key.DirectionDown).also { if (it && e.type == KeyEventType.KeyDown) toResults() }
         },
@@ -192,12 +324,13 @@ private fun FindTitles(model: AppModel, session: Session, typing: Boolean) = Col
             value = try { Result.success(session.findTitles(words)) } catch (e: IOException) { Result.failure(e) }
         }
         val found = hits?.getOrNull()
+        LaunchedEffect(found) { if (beside.value == null) beside.value = found?.firstOrNull() }
         when {
             words.length < 2 -> Note("Type at least 2 letters.")
             hits == null -> Box(Modifier.fillMaxWidth().padding(32.dp), Alignment.Center) { CircularProgressIndicator() }
             found == null -> Note("Your add-ons aren't answering.") { TextButton("Try again", { attempt++ }) }
             found.isEmpty() -> Note("Nothing matches \"$words\".")
-            else -> PosterGrid(model, session, found, { Tile(it.key, it.poster, it.name, listOfNotNull(if (it.type == "movie") "Movie" else "Series", it.year).joinToString(" "), seen = session.isWatched(it.key)) }, first = first) { openTitle(model, session, it) }
+            else -> PosterGrid(model, session, found, { Tile(it.key, it.poster, it.name, listOfNotNull(if (it.type == "movie") "Movie" else "Series", it.year).joinToString(" "), seen = session.isWatched(it.key)) }, first = first, onFocus = { beside.value = it }) { openTitle(model, session, it) }
         }
     }
 }

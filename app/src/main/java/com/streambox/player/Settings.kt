@@ -128,6 +128,9 @@ fun SettingsScreen(model: AppModel, session: Session) {
         SettingRow("Next episode", "From an add-on, it carries on with the same source when it can.", if (s.autoNext) "Plays by itself" else "Ask first") {
             choice = Choice("Next episode", listOf("Plays by itself", "Ask first"), if (s.autoNext) 0 else 1) { model.change(s.copy(autoNext = it == 0)) }
         }
+        if (IntroDb.tmdbKey.isNotEmpty()) SettingRow("Because you watched", "Recommendations in Discover. What you watch is looked up on TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.", if (s.recommend) "On" else "Off") {
+            choice = Choice("Because you watched", listOf("On", "Off"), if (s.recommend) 0 else 1) { model.change(s.copy(recommend = it == 0)) }
+        }
         SettingRow("Poster size", "Smaller posters fit more on the screen.", s.posterSize.label) {
             choice = Choice("Poster size", PosterSize.entries.map { it.label }, s.posterSize.ordinal) { model.change(s.copy(posterSize = PosterSize.entries[it])) }
         }

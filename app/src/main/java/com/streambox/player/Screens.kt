@@ -610,7 +610,7 @@ internal fun WatchedButton(on: Boolean, what: String = "", onToggle: () -> Unit)
 internal class Tile(val key: String, val icon: String, val name: String, val note: String? = null, val done: Float = 0f, val seen: Boolean = false)
 
 @Composable
-internal fun <T> PosterGrid(model: AppModel, session: Session, list: List<T>, tile: (T) -> Tile, onEnd: () -> Unit = {}, first: FocusRequester? = null, onOpen: (T) -> Unit) {
+internal fun <T> PosterGrid(model: AppModel, session: Session, list: List<T>, tile: (T) -> Tile, onEnd: () -> Unit = {}, first: FocusRequester? = null, onFocus: (T) -> Unit = {}, onOpen: (T) -> Unit) {
     val size = model.settings.posterSize
     val grid = rememberLazyGridState()
     // Asks for more a couple of rows before the end.
@@ -634,28 +634,35 @@ internal fun <T> PosterGrid(model: AppModel, session: Session, list: List<T>, ti
     ) {
         itemsIndexed(list, key = { i, it -> "$i/${tile(it).key}" }) { i, entry ->
             val item = tile(entry)
-            val source = remember { MutableInteractionSource() }
-            val focused by source.collectIsFocusedAsState()
-            val scale by animateFloatAsState(if (focused) 1.07f else 1f, label = "poster")
-            Column(Modifier.onFocusChanged { if (it.hasFocus) at[0] = i }.zIndex(if (focused) 1f else 0f).scale(scale)) {
-                Surface(
-                    { session.lastKey = item.key; onOpen(entry) }, (if (i == 0 && first != null) Modifier.focusRequester(first) else Modifier).startFocus(item.key == session.lastKey), shape = RoundedCornerShape(8.dp), color = Raised,
-                    border = if (focused) BorderStroke(3.dp, Focus) else null, interactionSource = source,
-                ) {
-                    Box(contentAlignment = Alignment.BottomCenter) {
-                        Poster(item.icon, item.name, Modifier.fillMaxWidth().padding(if (focused) 3.dp else 0.dp), size.text)
-                        if (item.seen) Box(Modifier.align(Alignment.TopEnd).padding(6.dp).size(20.dp).background(Accent, CircleShape).semantics { contentDescription = "Watched" }, Alignment.Center) {
-                            Text("✓", color = OnFocus, fontSize = 13.sp, lineHeight = 15.sp, fontWeight = FontWeight.Bold)
-                        }
-                        if (item.done > 0f) Box(Modifier.fillMaxWidth().padding(6.dp).height(4.dp).background(Color(0xB3000000), CircleShape)) {
-                            Box(Modifier.fillMaxWidth(item.done.coerceIn(0.03f, 1f)).fillMaxHeight().background(Accent, CircleShape))
-                        }
-                    }
+            PosterCard(size, item, (if (i == 0 && first != null) Modifier.focusRequester(first) else Modifier).startFocus(item.key == session.lastKey), onFocus = { at[0] = i; onFocus(entry) }) { session.lastKey = item.key; onOpen(entry) }
+        }
+    }
+}
+
+/** One poster with its title. Grows a little under the remote. [button] is for the part that can be selected. */
+@Composable
+internal fun PosterCard(size: PosterSize, item: Tile, button: Modifier = Modifier, modifier: Modifier = Modifier, middle: Boolean = false, onFocus: () -> Unit = {}, onOpen: () -> Unit) {
+    val source = remember { MutableInteractionSource() }
+    val focused by source.collectIsFocusedAsState()
+    val scale by animateFloatAsState(if (focused) 1.07f else 1f, label = "poster")
+    val align = if (middle) TextAlign.Center else TextAlign.Start
+    Column(modifier.onFocusChanged { if (it.hasFocus) onFocus() }.zIndex(if (focused) 1f else 0f).scale(scale)) {
+        Surface(
+            onOpen, button, shape = RoundedCornerShape(8.dp), color = Raised,
+            border = if (focused) BorderStroke(3.dp, Focus) else null, interactionSource = source,
+        ) {
+            Box(contentAlignment = Alignment.BottomCenter) {
+                Poster(item.icon, item.name, Modifier.fillMaxWidth().padding(if (focused) 3.dp else 0.dp), size.text)
+                if (item.seen) Box(Modifier.align(Alignment.TopEnd).padding(6.dp).size(20.dp).background(Accent, CircleShape).semantics { contentDescription = "Watched" }, Alignment.Center) {
+                    Text("✓", color = OnFocus, fontSize = 13.sp, lineHeight = 15.sp, fontWeight = FontWeight.Bold)
                 }
-                Text(item.name, Modifier.padding(top = 4.dp), color = if (focused) Ink else Muted, maxLines = size.lines, minLines = size.lines, overflow = TextOverflow.Ellipsis, fontSize = size.text.sp, lineHeight = (size.text + 3).sp)
-                item.note?.let { Text(it, color = Accent, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = size.text.sp, lineHeight = (size.text + 3).sp) }
+                if (item.done > 0f) Box(Modifier.fillMaxWidth().padding(6.dp).height(4.dp).background(Color(0xB3000000), CircleShape)) {
+                    Box(Modifier.fillMaxWidth(item.done.coerceIn(0.03f, 1f)).fillMaxHeight().background(Accent, CircleShape))
+                }
             }
         }
+        Text(item.name, Modifier.fillMaxWidth().padding(top = 4.dp), color = if (focused) Ink else Muted, textAlign = align, maxLines = size.lines, minLines = size.lines, overflow = TextOverflow.Ellipsis, fontSize = size.text.sp, lineHeight = (size.text + 3).sp)
+        item.note?.let { Text(it, Modifier.fillMaxWidth(), color = Accent, textAlign = align, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = size.text.sp, lineHeight = (size.text + 3).sp) }
     }
 }
 

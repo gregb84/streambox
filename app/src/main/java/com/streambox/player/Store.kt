@@ -63,6 +63,7 @@ data class Settings(
     val skipMode: SkipMode = SkipMode.BUTTON, // Intros, recaps and credits.
     val autoNext: Boolean = true, // Otherwise it asks at the end of an episode.
     val posterSize: PosterSize = PosterSize.LARGE, // Was "posters" in 1.10, where the same names meant larger sizes.
+    val recommend: Boolean = true, // Rows in Discover. Looking them up tells TMDB what was watched.
     val rowSize: RowSize = RowSize.MEDIUM, // Was "rows" in 1.8, where the same names meant larger sizes.
 )
 
@@ -152,8 +153,12 @@ class Store(context: Context) {
     fun watching(profile: String): List<Watching> = read("discover:$profile", object : TypeToken<List<Watching>>() {})
     fun setWatching(profile: String, items: List<Watching>) = write("discover:$profile", items)
 
+    /** What was watched for a while, latest first. Null before version 1.37. */
+    fun history(profile: String): List<Viewed>? = prefs.getString("history:$profile", null)?.let { read("history:$profile", object : TypeToken<List<Viewed>>() {}) }
+    fun setHistory(profile: String, items: List<Viewed>) = write("history:$profile", items)
+
     fun forget(profile: String) = prefs.edit().run {
-        listOf("fav", "seen", "recent", "last", "folded", "discover", "watched").forEach { remove("$it:$profile") }
+        listOf("fav", "seen", "recent", "last", "folded", "discover", "watched", "history").forEach { remove("$it:$profile") }
         Kind.entries.forEach { remove("groups:$profile:$it") }
         apply()
     }

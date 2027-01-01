@@ -144,6 +144,34 @@ class XtreamTest {
         Unit
     }
 
+    @Test fun recommendsForTheLastTenThingsWatched() = runBlocking {
+        val web = okhttp3.mockwebserver.MockWebServer()
+        web.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse {
+                val url = request.requestUrl!!
+                val n = url.encodedPath.split("/").getOrNull(3)
+                val answer = okhttp3.mockwebserver.MockResponse()
+                return when {
+                    url.encodedPath == "/3/search/tv" -> url.queryParameter("query")!!.let { q -> if (q == "Show 3") answer.setResponseCode(500) else answer.setBody("""{"results":[{"id":${q.substringAfter(' ')},"name":"$q"}]}""") }
+                    else -> answer.setBody("""{"results":[{"id":${n}00,"name":"After $n","poster_path":"/p.jpg"}]}""")
+                }
+            }
+        }
+        web.start()
+        val (a, b) = IntroDb.tmdbUrl to IntroDb.tmdbKey
+        IntroDb.tmdbUrl = web.url("/").toString()
+        try {
+            val history = (1..14).map { Viewed("SERIES:$it", Kind.SERIES, "Show $it") }
+            IntroDb.tmdbKey = ""
+            assertEquals(0, Recommendations(okhttp3.OkHttpClient()).because(history).size) // The version without a panel.
+            IntroDb.tmdbKey = "k"
+            val rows = Recommendations(okhttp3.OkHttpClient()).because(history)
+            assertEquals((1..11).filter { it != 3 }.map { "Show $it" }, rows.map { it.name }) // Ten, latest first, past one that failed.
+            assertEquals("After 11", rows.last().titles.single().name)
+        } finally { IntroDb.tmdbUrl = a; IntroDb.tmdbKey = b; web.shutdown() }
+        Unit
+    }
+
     @Test fun findsShowsThroughTmdb() = runBlocking {
         val web = okhttp3.mockwebserver.MockWebServer()
         val asked = java.util.Collections.synchronizedList(ArrayList<String>())
